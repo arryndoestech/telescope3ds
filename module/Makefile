@@ -152,6 +152,13 @@ $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 
+# The web viewer, compressed, as an array
+web.o	:	page.h
+
+page.h	:	$(TOPDIR)/../web/index.html
+	@echo $(notdir $<)
+	@(echo 'static const u8 webPage[] = {'; gzip -9nc $< | od -An -v -tu1 | sed 's/  */,/g; s/^,//; s/$$/,/'; echo '};') > $@
+
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data
 #---------------------------------------------------------------------------------

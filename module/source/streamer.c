@@ -26,6 +26,9 @@
 *   mode the client acks every frame and at most UDP_WINDOW frames are in
 *   flight, so the console's transmit queue never overflows.
 *
+*   A browser gets the web viewer (web/index.html) from port 80, and the same
+*   protocol through a WebSocket (web.c).
+*
 *   Wire protocol: control messages client -> server on TCP, little-endian:
 *     0x06                      : goodbye
 *     0x20 screens q transport port16 flags : start streaming
@@ -158,6 +161,7 @@
 #include "csvc.h"
 #include "jpeg.h"
 #include "remote_input.h"
+#include "web.h"
 
 #define STREAMER_PORT   4957
 #define SCREEN_HEIGHT   240
@@ -309,7 +313,7 @@ static void miniSocStepLogger(u32 step)
 
 #define CAPTURE_BUF_SIZE    0x60000 // >= 400 columns * 960 bytes (RGBA8)
 #define SLOT_BUF_SIZE       0x30000
-#define SLOT_HEADROOM       32 // room for the frame header in front of the data
+#define SLOT_HEADROOM       64 // room for the frame header (and the one of WebSocket) in front of the data
 #define SLOT_DATA_CAP       (SLOT_BUF_SIZE - SLOT_HEADROOM)
 #define NUM_SLOTS           2
 #define NUM_ENCODERS        2
@@ -2162,6 +2166,19 @@ static void cpuBoost(bool on)
 static bool sendAll(int fd, const void *buf, u32 len)
 {
     const u8 *p = (const u8 *)buf;
+    static u8 msg[WEB_HEADER_MAX + 2048]; // only used by the session's thread
+    if(fd == webSocketFd)
+    {
+        u32 n = webHeader(msg, len);
+        if(len <= sizeof(msg) - WEB_HEADER_MAX) // in one packet
+        {
+            memcpy(msg + n, buf, len);
+            p = msg;
+            len += n;
+        }
+        else if(socSend(fd, msg, n, 0) != (ssize_t)n)
+            return false;
+    }
     while(len > 0)
     {
         ssize_t r = socSend(fd, p, len, 0);
@@ -2176,6 +2193,14 @@ static bool sendAll(int fd, const void *buf, u32 len)
 static bool recvAll(int fd, void *buf, u32 len)
 {
     u8 *p = (u8 *)buf;
+    while(fd == webSocketFd && len > 0)
+    {
+        s32 n = webRecv(fd, p, len);
+        if(n < 0)
+            return false;
+        p += n;
+        len -= (u32)n;
+    }
     while(len > 0)
     {
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
@@ -2265,10 +2290,17 @@ static bool sendCounted(int fd, const void *buf, u32 len)
 static bool sendFrameTcp(Session *s, const FrameSlot *slot)
 {
     u16 part = slot->part ? (u16)(slot->partRow | slot->partRows << 8) : 0;
-    if(sendMerge)
+    if(sendMerge || s->ctrl == webSocketFd)
     {
         u8 *h = slot->data - 24; // SLOT_HEADROOM in front of the data
         putHeader(h, slot->delta ? 0x40 : 0x38, slot, part, slot->part ? slot->seq : 1);
+        if(s->ctrl == webSocketFd)
+        {
+            u8 web[WEB_HEADER_MAX];
+            u32 n = webHeader(web, slot->size + 24);
+            memcpy(h - n, web, n);
+            return sendCounted(s->ctrl, h - n, slot->size + 24 + n);
+        }
         return sendCounted(s->ctrl, h, slot->size + 24);
     }
     u8 h[24];
@@ -3029,7 +3061,15 @@ static bool pumpCommands(Session *s, int timeoutMs)
             return true;
 
         u8 op;
-        if(socRecv(s->ctrl, &op, 1, 0) <= 0)
+        if(s->ctrl == webSocketFd)
+        {
+            s32 n = webRecv(s->ctrl, &op, 1);
+            if(n < 0)
+                return false;
+            if(n == 0)
+                continue;
+        }
+        else if(socRecv(s->ctrl, &op, 1, 0) <= 0)
             return false; // disconnected
         if(!handleCommand(s, op))
             return false;
@@ -3329,6 +3369,35 @@ static void answerDiscovery(bool inUse)
     }
 }
 
+// The web viewer's port. Without it (e.g. another program has it) only
+// streaming.py works.
+static int webFd = -1;
+static u32 webHostId;
+
+static void openWeb(u32 hostId)
+{
+    webHostId = hostId;
+    webFd = webListen(hostId);
+    if(webFd < 0)
+        logPrintf("web: port %u is not available", (unsigned)WEB_PORT);
+}
+
+static void closeWeb(void)
+{
+    if(webFd >= 0)
+        socClose(webFd);
+    webFd = -1;
+}
+
+// During a session: others get the page, which tells them that the console is in use
+static void answerWeb(void)
+{
+    struct pollfd pfd = { .fd = webFd, .events = POLLIN, .revents = 0 };
+    struct sockaddr_in peer;
+    if(webFd >= 0 && socPoll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+        webAccept(webFd, webHostId, true, &peer);
+}
+
 static void streamerSession(int ctrl, const struct sockaddr_in *peer)
 {
     if(!isNew3DSAllowed(ctrl))
@@ -3362,6 +3431,7 @@ static void streamerSession(int ctrl, const struct sockaddr_in *peer)
         {
             lastDiscovery = svcGetSystemTick();
             answerDiscovery(true);
+            answerWeb();
         }
         if(!pumpCommands(&s, s.streaming ? 0 : 100))
             break;
@@ -3679,6 +3749,7 @@ static void streamerMain(void)
         streamerDiag.stage = 6;
         logPrintf("listening on port %u (fd %d)", (unsigned)STREAMER_PORT, listenFd);
         openDiscovery();
+        openWeb(hostId);
 
         u32 generation = wakeGeneration;
         for(;;)
@@ -3691,11 +3762,20 @@ static void streamerMain(void)
             }
             if(serverOff())
                 break;
-            struct pollfd pfds[2] = {
-                { .fd = listenFd, .events = POLLIN, .revents = 0 },
-                { .fd = discoveryFd, .events = POLLIN, .revents = 0 },
-            };
-            int r = socPoll(pfds, discoveryFd >= 0 ? 2 : 1, 1000);
+            struct pollfd pfds[3] = { { .fd = listenFd, .events = POLLIN, .revents = 0 } };
+            struct pollfd *discovery = NULL, *web = NULL;
+            nfds_t count = 1;
+            if(discoveryFd >= 0)
+            {
+                discovery = &pfds[count++];
+                *discovery = (struct pollfd){ .fd = discoveryFd, .events = POLLIN, .revents = 0 };
+            }
+            if(webFd >= 0)
+            {
+                web = &pfds[count++];
+                *web = (struct pollfd){ .fd = webFd, .events = POLLIN, .revents = 0 };
+            }
+            int r = socPoll(pfds, count, 1000);
             if(r < 0)
             {
                 logPrintf("listen loop: poll failed: %d", r);
@@ -3715,19 +3795,35 @@ static void streamerMain(void)
                 logPrintf("listen loop: socket error (revents %X)", (unsigned)pfds[0].revents);
                 break;
             }
-            if(discoveryFd >= 0 && pfds[1].revents != 0)
+            if(discovery != NULL && discovery->revents != 0)
                 answerDiscovery(false);
-            if(!(pfds[0].revents & POLLIN))
-                continue;
+            if(web != NULL && (web->revents & (POLLERR | POLLHUP | POLLNVAL)))
+            {
+                logPrintf("web: socket error");
+                closeWeb(); // until the listening sockets are created again
+                web = NULL;
+            }
 
             struct sockaddr_in peer;
-            socklen_t peerLen = sizeof(peer);
-            int ctrl = socAccept(listenFd, (struct sockaddr *)&peer, &peerLen);
-            if(ctrl < 0)
+            int ctrl;
+            if(pfds[0].revents & POLLIN)
             {
-                logPrintf("socAccept failed: %d", ctrl);
-                break;
+                socklen_t peerLen = sizeof(peer);
+                ctrl = socAccept(listenFd, (struct sockaddr *)&peer, &peerLen);
+                if(ctrl < 0)
+                {
+                    logPrintf("socAccept failed: %d", ctrl);
+                    break;
+                }
             }
+            else if(web != NULL && (web->revents & POLLIN))
+            {
+                ctrl = webAccept(webFd, hostId, false, &peer);
+                if(ctrl < 0)
+                    continue; // was only sent the page
+            }
+            else
+                continue;
 
             logPrintf("client connected (fd %d)", ctrl);
             // Keep Wi-Fi in infrastructure mode while the client is connected
@@ -3738,12 +3834,14 @@ static void streamerMain(void)
             streamerSession(ctrl, &peer);
             miniSocUnlockState(false);
             logPrintf("client disconnected (fd %d)", ctrl);
+            webSocketFd = -1;
             socClose(ctrl);
             if(listenerStale)
                 break; // new send buffer size: re-create the listening socket
         }
 
         closeDiscovery();
+        closeWeb();
         socClose(listenFd);
         svcSleepThread(1 * 1000 * 1000 * 1000LL);
     }

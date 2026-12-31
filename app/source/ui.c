@@ -191,11 +191,11 @@ static void card(const UiState *state, float bottom)
 {
     const float x = 26, y = 38, width = 272;
     bool showNote = state->busy || !state->running || state->note.kind != NOTE_INFO;
-    uint32_t accent = !showNote ? GREEN : state->note.kind == NOTE_ERROR ? RED : state->note.kind == NOTE_WARNING ? YELLOW : BLUE;
+    uint32_t accent = state->note.kind == NOTE_ERROR ? RED : state->note.kind == NOTE_WARNING ? YELLOW : BLUE;
     roundRect(12, y, 296, bottom - y, 8, CARD);
-    drawRect(12, y + 9, 3, bottom - y - 18, accent, accent);
     if(showNote)
     {
+        drawRect(12, y + 9, 3, bottom - y - 18, accent, accent);
         // The server may also have ended after the last note
         bool stopped = !state->busy && !state->running && state->note.kind == NOTE_INFO;
         drawText(FONT_BOLD, HEADING, x, 58, WHITE, stopped ? "The server is stopped" : state->note.heading);
@@ -207,14 +207,11 @@ static void card(const UiState *state, float bottom)
     }
     if(state->ip[0] != 0)
     {
-        char option[32];
-        drawText(FONT_BOLD, HEADING, x, 58, WHITE, "Start streaming.py on your PC");
-        const char *hint = "Not found? Add";
-        drawText(FONT_TEXT, TEXT, x, 82, GREY, hint);
-        snprintf(option, sizeof(option), "--ip %s", state->ip);
-        float left = x + floorf(textWidth(FONT_TEXT, TEXT, hint)) + 8;
-        roundRect(left, 67, floorf(textWidth(FONT_TEXT, TEXT, option)) + 16, 21, 5, CARD_DARK);
-        drawText(FONT_TEXT, TEXT, left + 8, 82, BLUE, option);
+        char address[32];
+        drawText(FONT_BOLD, HEADING, x, 58, WHITE, "Open this in your browser");
+        snprintf(address, sizeof(address), "http://%s", state->ip);
+        roundRect(x, 67, floorf(textWidth(FONT_TEXT, TEXT, address)) + 16, 21, 5, CARD_DARK);
+        drawText(FONT_TEXT, TEXT, x + 8, 82, BLUE, address);
     }
     else
     {

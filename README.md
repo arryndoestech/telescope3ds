@@ -4,27 +4,19 @@ Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
 
 ## Setup
 
-You need a New 3DS or New 2DS with Luma 13.0 or newer, and Python installed on your computer.
+You need a New 3DS or New 2DS with Luma 13.0 or newer, and any device with a web browser in the same network.
 
-1. Get the files from the [latest release](https://github.com/arryndoestech/telescope3ds/releases/latest).
-   Install `telescope3ds.cia` with FBI, or copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
+1. On the console, open FBI, choose **Remote Install** > **Scan QR Code** and scan this:
+
+   ![QR code for FBI](docs/install-qr.png)
+
+   Or get the files from the [latest release](https://github.com/arryndoestech/telescope3ds/releases/latest):
+   install `telescope3ds.cia` with FBI, or copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
 2. Open **Telescope3DS** on the console. The first time, it may offer to turn on Luma's option "Enable loading
    external FIRMs and modules" and to restart the console: press **X**, then open it again.
-3. The server is running now; you can close the app and play. Open the app again each time you have switched the
-   console off.
-4. On the computer:
+3. The server is running now. Open the address that the app shows (like `http://192.168.178.20`) in your browser.
 
-   ```
-   python3 -m venv venv
-   ./venv/bin/pip install pygame-ce
-   ./venv/bin/python streaming.py
-   ```
-
-   The next time, only the last line is needed.
-   On Windows, use `python` instead of `python3` and `venv\Scripts\`
-   instead of `./venv/bin/`.
-
-If the console is not found, add `--ip` and the address that the app shows.
+You can close the app and play. Open it again each time you have switched the console off.
 
 ## Controls
 
@@ -38,14 +30,29 @@ If the console is not found, add `--ip` and the address that the app shows.
 | Mouse on the bottom screen | stylus |
 
 Controller input is also supported  
+On touch screens there are on-screen buttons  
 **H** opens the settings  
-**Shift+H** shows button mappings  
-More options:
-`./venv/bin/python streaming.py --help`.
+**Shift+H** shows button mappings
 
 ![The settings of the viewer](docs/settings.png)
 
 If remote control is not available, turn off InputRedirection in Luma's Rosalina menu.
+
+## Desktop viewer
+
+`streaming.py` does the same as the web page in a window of its own. It needs Python:
+
+```
+python3 -m venv venv
+./venv/bin/pip install pygame-ce
+./venv/bin/python streaming.py
+```
+
+The next time, only the last line is needed.
+On Windows, use `python` instead of `python3` and `venv\Scripts\` instead of `./venv/bin/`.
+
+If the console is not found, add `--ip` and the address that the app shows, without `http://`.
+More options: `./venv/bin/python streaming.py --help`.
 
 ## Building
 

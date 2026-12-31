@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 arryndoestech. SPDX-License-Identifier: GPL-3.0-or-later
+     The web viewer of Telescope3DS. The console serves this file itself (module/source/web.c); it does
+     the same as streaming.py. The protocol is described at the top of module/source/streamer.c. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0a0e20">
+<title>Telescope3DS</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='10' fill='%231a2248'/%3E%3Cg stroke='%2396a6c4' stroke-width='3' stroke-linecap='round'%3E%3Cpath d='M22 26 12 44M23 26v18M23 26l11 18'/%3E%3C/g%3E%3Cg transform='rotate(-32 22 24)'%3E%3Cpath fill='%2396a6c4' d='M5 22h9v4H5z'/%3E%3Cpath fill='%23f0f3fa' d='M13 20h15v8H13zM27 19h12v10H27z'/%3E%3Cpath fill='%2346a0fa' d='M1 21h4v6H1zM39 17h4v14h-4z'/%3E%3C/g%3E%3Ccircle cx='22' cy='25' r='3.5' fill='%2346a0fa'/%3E%3C/svg%3E">
+<style>
+:root { --card: #141b3a; --dark: #0b0f23; --line: #303c6c; --white: #f0f3fa; --grey: #a8b6d4; --blue: #46a0fa; --yellow: #ffc850; --green: #50d282; --red: #f06469; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; }
+body { background: linear-gradient(#0a0e20, #1a2248 60%, #263062); color: var(--white); font: 15px/1.4 system-ui, sans-serif;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; touch-action: none; }
+button, select, input { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+#stage { position: fixed; inset: 0; }
+#stage canvas { position: absolute; background: #000; border-radius: 4px; }
+#stage.sharp canvas { image-rendering: pixelated; }
+#bottom.pen { cursor: crosshair; }
+#bar { position: fixed; top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); display: flex; gap: 6px; z-index: 3; transition: opacity .3s; }
+#bar.idle { opacity: 0; }
+#bar button { width: 40px; height: 40px; border: 0; border-radius: 10px; background: #0b0f23cc; cursor: pointer; display: grid; place-items: center; }
+#bar button:hover, #bar button:focus-visible { background: var(--line); }
+#bar svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#bar .off { color: var(--grey); }
+#message { position: fixed; inset: 0; margin: auto; width: min(430px, calc(100vw - 32px)); height: fit-content; padding: 22px 24px; background: var(--card); border-radius: 14px; border-left: 4px solid var(--blue); z-index: 2; }
+#message.bad { border-color: var(--yellow); }
+#message h1 { margin: 0 0 6px; font-size: 20px; }
+#message p { margin: 0; color: var(--grey); }
+#notice { position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%); width: max-content; max-width: min(560px, calc(100vw - 24px)); padding: 10px 16px; background: var(--dark); border: 1px solid var(--line); border-radius: 10px; z-index: 4; text-align: center; cursor: pointer; }
+body:has(#pad:not([hidden])) #notice { top: 60px; bottom: auto; }
+#status { position: fixed; left: 8px; bottom: 6px; padding: 2px 8px; background: #0b0f23cc; border-radius: 6px; font: 12px/1.5 ui-monospace, monospace; z-index: 1; pointer-events: none; }
+.panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(430px, 100vw); padding: 16px max(18px, env(safe-area-inset-right)) 24px 18px; background: var(--card); overflow-y: auto; z-index: 5; box-shadow: -8px 0 30px #0008; touch-action: pan-y; }
+.panel header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.panel h2 { margin: 0; font-size: 20px; }
+.panel h3 { margin: 20px 0 4px; font-size: 13px; color: var(--blue); }
+.panel header button { width: 36px; height: 36px; border: 0; border-radius: 8px; background: var(--line); cursor: pointer; font-size: 18px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 44px; border-bottom: 1px solid #ffffff12; }
+.row small { display: block; color: var(--grey); font-size: 12.5px; line-height: 1.3; }
+.row > span { padding: 6px 0; }
+.row select { flex: none; padding: 7px 8px; background: var(--dark); border: 1px solid var(--line); border-radius: 8px; }
+.row .range { flex: none; display: flex; align-items: center; gap: 8px; }
+.row output { width: 30px; text-align: right; font-variant-numeric: tabular-nums; }
+input[type=range] { width: 120px; accent-color: var(--blue); touch-action: pan-y; }
+input[type=checkbox] { flex: none; appearance: none; width: 44px; height: 26px; margin: 0; border-radius: 13px; background: var(--line); position: relative; cursor: pointer; transition: background .15s; }
+input[type=checkbox]::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--white); transition: left .15s; }
+input[type=checkbox]:checked { background: var(--blue); }
+input[type=checkbox]:checked::after { left: 21px; }
+kbd { display: inline-block; min-width: 20px; padding: 0 5px; margin-right: 2px; background: var(--dark); border: 1px solid var(--line); border-radius: 5px; font: 12px/1.6 ui-monospace, monospace; text-align: center; }
+table { width: 100%; border-collapse: collapse; }
+td, th { padding: 6px 8px 6px 0; border-bottom: 1px solid #ffffff12; text-align: left; font-weight: 400; }
+th { color: var(--grey); font-size: 13px; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+/* On-screen buttons */
+#pad > * { position: fixed; z-index: 1; touch-action: none; }
+#pad button { border: 1px solid #ffffff30; background: #0b0f2399; color: var(--white); font-weight: 600; padding: 0; }
+#pad button.down { background: var(--blue); }
+.round { width: 48px; height: 48px; border-radius: 50%; font-size: 18px; }
+.long { width: 62px; height: 38px; border-radius: 10px; font-size: 14px; }
+#stick, #dpad { width: 92px; height: 92px; border-radius: 50%; border: 1px solid #ffffff30; background: #0b0f2399; }
+#dpad { border-radius: 16px; }
+#dpad svg { display: block; width: 100%; height: 100%; fill: #a8b6d4cc; pointer-events: none; }
+#dpad .down { fill: var(--blue); }
+#stick i { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px; border-radius: 50%; background: #a8b6d4cc; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="top" width="400" height="240"></canvas><canvas id="bottom" width="320" height="240"></canvas></div>
+<div id="bar">
+  <button id="bSound" title="Sound (M)" aria-label="Sound"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9z"/><path class="on" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="no" d="m17 9.5 5 5m0-5-5 5"/></svg></button>
+  <button id="bPad" title="On-screen buttons" aria-label="On-screen buttons"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="11" rx="5.5"/><path d="M8 10.5v4M6 12.5h4M15.5 13.7v.1M18 11.3v.1"/></svg></button>
+  <button id="bFull" title="Full screen" aria-label="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+  <button id="bSet" title="Settings (H)" aria-label="Settings"><svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></button>
+</div>
+<div id="message"><h1></h1><p></p></div>
+<div id="notice" hidden></div>
+<div id="status" hidden></div>
+<div id="pad" hidden></div>
+<section class="panel" id="settings" hidden><header><h2>Settings</h2><button aria-label="Close">&#x2715;</button></header><div></div></section>
+<section class="panel" id="mapping" hidden><header><h2>Button mapping</h2><button aria-label="Close">&#x2715;</button></header><div></div></section>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const mac = /Mac/.test(navigator.platform);
+const touchDevice = matchMedia("(pointer: coarse)").matches;
+
+// ---------------------------------------------------------------- Settings
+
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, bottomFps: 30, bottomQuality: 85,
+  screens: 3, layout: "auto", sharp: false, smooth: true, auto: true, status: false, pad: touchDevice };
+const set = { ...DEFAULTS };
+try {
+  const saved = JSON.parse(localStorage.telescope || "{}");
+  for (const k in DEFAULTS) if (typeof saved[k] === typeof DEFAULTS[k]) set[k] = saved[k];
+} catch { /* damaged or not allowed: defaults */ }
+const save = () => { try { localStorage.telescope = JSON.stringify(set); } catch { /* not allowed */ } };
+
+const FPS = [5, 10, 15, 20, 25, 30, 60];
+const fpsChoices = FPS.map(f => [f, f < 60 ? f + " fps" : "no limit"]);
+const ROWS = [
+  ["Control"],
+  ["control", "Remote control", "keyboard, mouse and controllers go to the console", "Tab"],
+  ["swap", "Swap D-pad and circle pad", "arrows and WASD, D-pad and left stick", "F3"],
+  ["pad", "On-screen buttons", "for touch screens"],
+  ["Sound"],
+  ["sound", "Sound", "about 35 KB/s", "M"],
+  ["volume", "Volume", "", "V", [0, 100]],
+  ["Picture"],
+  ["screens", "Screens", "", "X", [[3, "both"], [1, "top"], [2, "bottom"]]],
+  ["layout", "Layout", "of both screens", "N", [["auto", "automatic"], ["side", "side by side"], ["stacked", "stacked"]]],
+  ["topFps", "Top: frame rate", "lower: sharper on slow Wi-Fi", "R", fpsChoices],
+  ["topQuality", "Top: max. quality", "", "T", [5, 100]],
+  ["bottomFps", "Bottom: frame rate", "lower: more room for the top screen", "F", fpsChoices],
+  ["bottomQuality", "Bottom: max. quality", "", "G", [5, 100]],
+  ["auto", "Automatic quality", "lowers the quality on slow Wi-Fi", "Y"],
+  ["smooth", "Smooth motion", "even motion, about 10 ms more delay", "P"],
+  ["sharp", "Sharp pixels", "no smoothing when enlarged"],
+  ["status", "Status texts", "frame rates and data rate", "O"],
+];
+const controls = {}; // setting -> function that shows its value
+{
+  const box = $("settings").lastElementChild;
+  for (const [key, name, hint, hotkey, values] of ROWS) {
+    if (!name) { box.append(Object.assign(document.createElement("h3"), { textContent: key })); continue; }
+    const row = Object.assign(document.createElement("label"), { className: "row" });
+    const text = document.createElement("span");
+    text.append(name);
+    if (hotkey && !touchDevice) text.append(" ", Object.assign(document.createElement("kbd"), { textContent: hotkey }));
+    if (hint) text.append(Object.assign(document.createElement("small"), { textContent: hint }));
+    let input;
+    if (!values) {
+      input = Object.assign(document.createElement("input"), { type: "checkbox" });
+      input.onchange = () => change(key, input.checked);
+      controls[key] = () => { input.checked = set[key]; };
+      row.append(text, input);
+    } else if (typeof values[0] === "number") {
+      input = Object.assign(document.createElement("input"), { type: "range", min: values[0], max: values[1], step: 5 });
+      const out = document.createElement("output"), wrap = Object.assign(document.createElement("span"), { className: "range" });
+      input.oninput = () => change(key, +input.value);
+      controls[key] = () => { input.value = set[key]; out.textContent = set[key]; };
+      wrap.append(input, out);
+      row.append(text, wrap);
+    } else {
+      input = document.createElement("select");
+      for (const [v, label] of values) input.append(new Option(label, v));
+      input.onchange = () => change(key, values[input.selectedIndex][0]);
+      controls[key] = () => { input.selectedIndex = values.findIndex(v => v[0] === set[key]); };
+      row.append(text, input);
+    }
+    box.append(row);
+  }
+  const more = Object.assign(document.createElement("div"), { className: "row" });
+  const show = Object.assign(document.createElement("button"), { textContent: "Show", onclick: () => openPanel("mapping") });
+  show.style.cssText = "border:0;border-radius:8px;background:var(--line);padding:7px 14px;cursor:pointer";
+  more.append("Button mapping", show);
+  box.append(more);
+}
+
+function change(key, value) {
+  set[key] = value;
+  save();
+  const q = n => Math.max(1, Math.min(100, n));
+  switch (key) {
+    case "control": if (!value) sendInput(neutralInput); break;
+    case "sound": player.reset(); send(0x36, value ? 1 : 0); if (value) player.unlock(); break;
+    case "topFps": send(0x34, 1, value < 60 ? value : 0); break;
+    case "bottomFps": send(0x34, 0, value < 60 ? value : 0); break;
+    case "topQuality": send(0x29, 1, q(value)); break;
+    case "bottomQuality": send(0x29, 0, q(value)); break;
+    case "auto": send(0x2B, value ? 2 : 0, 30); break;
+    case "screens": send(0x23, value); break;
+    case "smooth": playout = new Playout(); break;
+  }
+  showSettings();
+}
+
+function showSettings() {
+  for (const k in controls) controls[k]();
+  $("stage").classList.toggle("sharp", set.sharp);
+  $("status").hidden = !set.status;
+  $("bSound").classList.toggle("off", !set.sound);
+  $("bSound").querySelector(".on").style.display = set.sound ? "" : "none";
+  $("bSound").querySelector(".no").style.display = set.sound ? "none" : "";
+  $("bPad").classList.toggle("off", !set.pad);
+  showMapping();
+  layout();
+}
+
+function openPanel(id) { // null: none
+  for (const p of ["settings", "mapping"]) $(p).hidden = p !== id;
+  document.activeElement?.blur();
+  releaseAll();
+  if (id === "mapping") showMapping();
+}
+const panelOpen = () => !$("settings").hidden || !$("mapping").hidden;
+for (const p of ["settings", "mapping"]) $(p).querySelector("header button").onclick = () => openPanel(null);
+
+let noticeTimer;
+function notice(text, seconds = 12) {
+  $("notice").textContent = text;
+  $("notice").hidden = !text;
+  clearTimeout(noticeTimer);
+  if (text) noticeTimer = setTimeout(() => { $("notice").hidden = true; }, seconds * 1000);
+}
+$("notice").onclick = () => { $("notice").hidden = true; };
+
+function message(title, text, bad) {
+  $("message").hidden = !title;
+  $("message").className = bad ? "bad" : "";
+  $("message").children[0].textContent = title || "";
+  $("message").children[1].textContent = text || "";
+}
+
+// ---------------------------------------------------------------- Layout
+
+const view = { top: $("top"), bottom: $("bottom") };
+
+function layout() {
+  const both = set.screens === 3, touchPad = set.pad && set.control;
+  let w = innerWidth, h = innerHeight, x0 = 0, y0 = 0;
+  const portrait = h > w;
+  // Room for the on-screen buttons: below, or at both sides
+  if (touchPad && portrait) h -= 262;
+  else if (touchPad) { x0 = 164; w -= 328; }
+  const stacked = both && (set.layout === "stacked" || set.layout === "auto" && w / h < 1.3); // whichever is larger
+  const size = !both ? [set.screens === 1 ? 400 : 320, 240] : stacked ? [400, 480] : [720, 240];
+  const s = Math.max(0.2, Math.min(w / size[0], h / size[1]));
+  const x = x0 + (w - size[0] * s) / 2, y = y0 + (h - size[1] * s) / 2;
+  const place = (c, px, py, cw) => { c.style.cssText = `left:${x + px * s}px;top:${y + py * s}px;width:${cw * s}px;height:${240 * s}px`; };
+  view.top.hidden = !(set.screens & 1);
+  view.bottom.hidden = !(set.screens & 2);
+  place(view.top, 0, 0, 400);
+  place(view.bottom, !both ? 0 : stacked ? 40 : 400, both && stacked ? 240 : 0, 320);
+  view.bottom.classList.toggle("pen", set.control);
+  layoutPad(touchPad, portrait);
+}
+addEventListener("resize", layout);
+
+$("bSound").onclick = () => change("sound", !set.sound);
+$("bPad").onclick = () => change("pad", !set.pad);
+$("bSet").onclick = () => openPanel($("settings").hidden ? "settings" : null);
+$("bFull").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({ navigationUI: "hide" });
+if (!document.documentElement.requestFullscreen) $("bFull").hidden = true;
+let barTimer;
+function wakeBar() {
+  $("bar").classList.remove("idle");
+  clearTimeout(barTimer);
+  barTimer = setTimeout(() => { if (connected && !panelOpen()) $("bar").classList.add("idle"); }, 3000);
+}
+for (const e of ["pointermove", "pointerdown"]) addEventListener(e, ev => { if (e === "pointerdown" || ev.clientY < 90) wakeBar(); });
+
+// ---------------------------------------------------------------- Sound
+// The same rules as AudioPlayer in streaming.py: a small buffer that grows when it ran empty, played up to
+// 1% faster or slower to keep its size. ScriptProcessorNode because AudioWorklet needs https.
+
+const STEPS = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130,
+  143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552,
+  1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635,
+  13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
+const INDEX = [-1, -1, -1, -1, 2, 4, 6, 8];
+
+class Player {
+  RATE = 32728; SIZE = 1 << 16; // samples in the ring
+  left = new Float32Array(this.SIZE); right = new Float32Array(this.SIZE);
+  read = 0; write = 0; wanted = 0.06; playing = false; lastFrame = null; context = null;
+
+  reset() { this.read = this.write = 0; this.playing = false; this.lastFrame = null; }
+  buffered() { return (this.write - this.read) / this.RATE; }
+
+  unlock() { // browsers only start sound after a click or a key
+    if (!set.sound) return;
+    if (!this.context) {
+      const Context = window.AudioContext || window.webkitAudioContext;
+      if (!Context) return;
+      this.context = new Context({ latencyHint: "interactive" });
+      this.node = this.context.createScriptProcessor(512, 0, 2);
+      this.node.onaudioprocess = e => this.pull(e.outputBuffer);
+      this.node.connect(this.context.destination);
+    }
+    if (this.context.state !== "running") this.context.resume().catch(() => {});
+  }
+
+  feed(mode, count, frame, v, at) { // v: DataView of the message
+    if (this.context?.state !== "running") { this.reset(); return; }
+    if (this.lastFrame !== null) {
+      const gap = frame - this.lastFrame & 0xFFFF;
+      if (gap > 0 && gap <= 4) for (let i = 0; i < gap * 160; i++) this.put(0, 0); // short: silence keeps the timing
+    }
+    this.lastFrame = frame + count / 160 & 0xFFFF;
+    if (mode === 2) {
+      for (let i = 0; i < count; i++, at += 4) this.put(v.getInt16(at, true), v.getInt16(at + 2, true));
+    } else {
+      const p = [v.getInt16(at, true), v.getInt16(at + 4, true)], n = [v.getUint8(at + 2), v.getUint8(at + 6)];
+      const next = (c, code) => {
+        const step = STEPS[n[c]];
+        const d = (step >> 3) + (code & 4 ? step : 0) + (code & 2 ? step >> 1 : 0) + (code & 1 ? step >> 2 : 0);
+        p[c] = Math.max(-32768, Math.min(32767, p[c] + (code & 8 ? -d : d)));
+        n[c] = Math.max(0, Math.min(88, n[c] + INDEX[code & 7]));
+      };
+      at += 8;
+      for (let i = 0; i < count; i++) {
+        const b = v.getUint8(at + i);
+        next(0, b & 15); next(1, b >> 4);
+        this.put(p[0], p[1]);
+      }
+    }
+    if (this.buffered() > this.wanted + 0.15) this.read = this.write - this.wanted * this.RATE; // far behind
+  }
+
+  put(l, r) { const i = this.write++ & this.SIZE - 1; this.left[i] = l / 32768; this.right[i] = r / 32768; }
+
+  pull(out) {
+    const L = out.getChannelData(0), R = out.getChannelData(1), n = L.length, have = this.buffered(), m = this.SIZE - 1;
+    if (!this.playing) {
+      if (have < Math.max(this.wanted, 2 * n / out.sampleRate) || !set.sound) { L.fill(0); R.fill(0); return; }
+      this.playing = true;
+    }
+    let speed = 1;
+    if (Math.abs(have - this.wanted) > 0.02) speed += Math.max(-0.01, Math.min(0.01, (have - this.wanted) * 0.1));
+    const step = speed * this.RATE / out.sampleRate, volume = set.volume / 100;
+    for (let k = 0; k < n; k++) {
+      const i = Math.floor(this.read), f = this.read - i;
+      if (i + 1 >= this.write) { // ran empty: collect a buffer again
+        L.fill(0, k); R.fill(0, k);
+        this.playing = false;
+        this.wanted = Math.min(0.25, this.wanted + 0.02);
+        return;
+      }
+      L[k] = (this.left[i & m] + (this.left[i + 1 & m] - this.left[i & m]) * f) * volume;
+      R[k] = (this.right[i & m] + (this.right[i + 1 & m] - this.right[i & m]) * f) * volume;
+      this.read += step;
+    }
+  }
+}
+const player = new Player();
+for (const e of ["pointerup", "keydown"]) addEventListener(e, () => player.unlock(), true);
+
+// ---------------------------------------------------------------- Picture
+
+// When to show each image (Playout in streaming.py): at the time the console displayed it plus a delay that 90%
+// of the recent images arrive within
+class Playout {
+  last = null; clock = 0; offsets = []; delay = null;
+  due(shownMs, now) {
+    if (!shownMs) return 0;
+    if (this.last !== null) this.clock += (shownMs - this.last + 0x8000 & 0xFFFF) - 0x8000;
+    this.last = shownMs;
+    this.offsets.push([now, now - this.clock]);
+    while (this.offsets[0][0] < now - 3000) this.offsets.shift();
+    const s = this.offsets.map(o => o[1]).sort((a, b) => a - b);
+    const target = Math.min(s[Math.floor(s.length * 0.9)], s[0] + 30);
+    if (this.delay === null || Math.abs(target - this.delay) > 200) this.delay = target;
+    else this.delay += Math.max(-0.5, Math.min(0.5, target - this.delay));
+    return this.clock + this.delay;
+  }
+}
+let playout = new Playout();
+
+// The images arrive rotated: 240 pixels wide, each row is a column of the screen
+class Screen {
+  constructor(canvas, width) {
+    this.width = width;
+    this.out = canvas.getContext("2d", { alpha: false });
+    this.canvas = Object.assign(document.createElement("canvas"), { width: 240, height: width }); // the newest image
+    this.draw = this.canvas.getContext("2d", { alpha: false });
+    this.reset();
+  }
+  reset() {
+    this.valid = false; this.pending = null;
+    for (const w of this.waiting || []) w.image.close?.();
+    this.waiting = []; this.spare = [];
+  }
+
+  // Pastes a frame onto the image. Split mode: an image is complete when both of its parts are here
+  paste(f, image) {
+    if (this.pending && (!f.part || this.pending.seq !== f.seq || this.pending.halves.has(f.first))) { this.pending = null; this.show(0); }
+    const full = this.width / 16;
+    if (f.delta) {
+      if (!this.valid) { send(0x2A); return; }
+      if (image) for (let b = 0, i = 0; b < 15 * f.rows; b++) if (f.bitmap[b >> 3] >> (b & 7) & 1) {
+        this.draw.drawImage(image, i % 15 * 16, (i / 15 | 0) * 16, 16, 16, b % 15 * 16, (f.first + (b / 15 | 0)) * 16, 16, 16);
+        i++;
+      }
+    } else if (image) {
+      this.draw.drawImage(image, 0, f.first * 16);
+      this.valid = true;
+    }
+    if (f.part && f.rows !== full) {
+      this.pending ||= { seq: f.seq, halves: new Set(), since: performance.now() };
+      this.pending.halves.add(f.first);
+      if (this.pending.halves.size < 2 && !f.complete) return;
+      this.pending = null;
+    }
+    this.show(f.due);
+  }
+
+  // Shows the image as it is now, at a time (0: with the next picture of the display)
+  show(due) {
+    let copy = this.spare.pop();
+    if (!copy) {
+      copy = Object.assign(document.createElement("canvas"), { width: 240, height: this.width });
+      copy.draw = copy.getContext("2d", { alpha: false });
+    }
+    copy.draw.drawImage(this.canvas, 0, 0);
+    this.waiting.push({ due, image: copy });
+  }
+
+  tick(now) {
+    if (this.pending && now - this.pending.since > 250) { this.pending = null; this.show(0); }
+    let next = null;
+    while (this.waiting.length && (this.waiting[0].due <= now + 4 || this.waiting.length > 6)) {
+      if (next) this.spare.push(next.image);
+      next = this.waiting.shift();
+    }
+    if (!next) return;
+    this.out.setTransform(0, -1, 1, 0, 0, 240);
+    this.out.drawImage(next.image, 0, 0);
+    this.spare.push(next.image);
+  }
+}
+const screens = [new Screen(view.bottom, 320), new Screen(view.top, 400)]; // as in the protocol: 0 bottom, 1 top
+
+const stats = { frames: [0, 0], bytes: 0, quality: [0, 0], since: performance.now() };
+let queue = Promise.resolve(), queued = 0, skipping = false;
+
+function frame(type, d) { // d: the whole message
+  const v = new DataView(d.buffer, d.byteOffset, d.length), flags = d[2], s = flags & 1, screen = screens[s];
+  const f = { delta: type === 0x40, part: !!(flags & 2), complete: !!(flags & 4), first: 0, rows: screen.width / 16, seq: v.getUint16(10, true), due: 0 };
+  if (f.part) { f.first = d[8]; f.rows = d[9]; }
+  stats.frames[s] += f.rows * 16 / screen.width;
+  stats.bytes += d.length;
+  stats.quality[s] = d[3];
+  // Too slow to decode all: drop what waits, and go on with whole images
+  if (queued > 24) { if (!skipping) send(0x2A); skipping = true; }
+  if (skipping) { if (f.delta || f.part && f.first || queued > 4) return; skipping = false; }
+  let data = d.subarray(24);
+  if (f.delta) {
+    const n = 15 * f.rows + 7 >> 3;
+    f.bitmap = data.subarray(0, n);
+    data = data.subarray(n);
+  }
+  if (set.smooth && !document.hidden) f.due = playout.due(v.getUint16(18, true), performance.now());
+  // Decoded at the same time, pasted in order
+  const image = data.length ? createImageBitmap(new Blob([data], { type: "image/jpeg" })) : Promise.resolve(null);
+  image.catch(() => {});
+  queued++;
+  const link = socket;
+  queue = queue.then(() => image).then(i => { if (link === socket) screen.paste(f, i); i?.close(); }, () => send(0x2A)).then(() => { queued--; });
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  screens[0].tick(performance.now());
+  screens[1].tick(performance.now());
+  readInput(now);
+}
+
+setInterval(() => {
+  const now = performance.now(), t = (now - stats.since) / 1000;
+  const rate = s => `${(stats.frames[s] / t).toFixed(0)} fps q${stats.quality[s]}`;
+  if (set.status) $("status").textContent = (set.screens & 1 ? `top ${rate(1)}   ` : "") + (set.screens & 2 ? `bottom ${rate(0)}   ` : "")
+    + `${(stats.bytes / t / 1e6).toFixed(2)} MB/s` + (set.sound && player.playing ? `   sound ${(player.buffered() * 1000).toFixed(0)} ms` : "");
+  Object.assign(stats, { frames: [0, 0], bytes: 0, since: now });
+  if (document.hidden) for (const s of screens) { while (s.waiting.length > 1) s.spare.push(s.waiting.shift().image); }
+}, 1000);
+
+// ---------------------------------------------------------------- Connection
+
+let socket = null, connected = false, lastData = 0, buffer = new Uint8Array(0), welcome = false;
+
+function send(...bytes) { if (socket?.readyState === 1) socket.send(new Uint8Array(bytes)); }
+
+function connect() {
+  const s = socket = new WebSocket(`ws://${location.host}/stream`);
+  s.binaryType = "arraybuffer";
+  buffer = new Uint8Array(0);
+  welcome = false;
+  lastData = performance.now();
+  s.onmessage = e => {
+    if (s !== socket) return;
+    lastData = performance.now();
+    try { receive(new Uint8Array(e.data)); } catch (error) { console.error(error); s.close(); }
+  };
+  s.onclose = () => { if (s === socket) lost(); };
+}
+
+function lost() {
+  const before = connected, s = socket;
+  socket = null;
+  connected = false;
+  s?.close();
+  player.reset();
+  if (before) message("Connection lost", "Trying again... Is the console asleep, or was the server stopped?", true);
+  else message("Not connected", "The console does not answer, or somebody else is watching. Trying again...", true);
+  wakeBar();
+  setTimeout(connect, 2000);
+}
+
+setInterval(() => { // the console sends something every 0.5 s
+  if (socket && performance.now() - lastData > (connected ? 3500 : 8000)) lost();
+}, 500);
+
+function started() {
+  connected = true;
+  for (const s of screens) s.reset();
+  playout = new Playout();
+  player.reset();
+  send(0x26); // before the start: the streamer switches surround sound to stereo
+  const flags = 1 | 8 | 16 | 32 | 128; // 804 MHz, complete images and times, changed blocks, keep-alive, split mode
+  send(0x20, set.screens, set.topQuality, 0, 0, 0, flags);
+  send(0x29, 0, set.bottomQuality);
+  if (set.auto) send(0x2B, 2, 30);
+  send(0x2C, 15);
+  send(0x34, 1, set.topFps < 60 ? set.topFps : 0);
+  send(0x34, 0, set.bottomFps < 60 ? set.bottomFps : 0);
+  send(0x2F, 1);
+  send(0x37);
+  if (set.sound) send(0x36, 1);
+  message(null);
+  wakeBar();
+}
+
+// The messages of the protocol, one after the other; a WebSocket message may hold a part of one or several
+function receive(data) {
+  let d = data;
+  if (buffer.length) {
+    d = new Uint8Array(buffer.length + data.length);
+    d.set(buffer);
+    d.set(data, buffer.length);
+  }
+  let at = 0;
+  const v = new DataView(d.buffer, d.byteOffset, d.length);
+  if (!welcome) {
+    if (d.length < 25) { buffer = d; return; }
+    welcome = true;
+    at = 25;
+    started();
+  }
+  while (d.length - at >= 2) {
+    if (d[at] !== 0x13) throw new Error("unexpected data");
+    const type = d[at + 1], left = d.length - at;
+    let size;
+    switch (type) {
+      case 0x38: case 0x40: size = left < 24 ? Infinity : 24 + v.getUint32(at + 12, true); break;
+      case 0x3A: size = left < 4 ? Infinity : 4 + v.getUint16(at + 2, true); break;
+      case 0x41: case 0x3E: size = 2; break;
+      case 0x42: size = left < 10 ? Infinity : 10 + (d[at + 2] === 2 ? 4 * v.getUint16(at + 4, true) : 8 + v.getUint16(at + 4, true)); break;
+      case 0x43: size = 3; break;
+      default: throw new Error("unknown message " + type);
+    }
+    if (left < size) break;
+    if (type === 0x38 || type === 0x40) frame(type, d.subarray(at, at + size));
+    else if (type === 0x42 && set.sound) player.feed(d[at + 2], v.getUint16(at + 4, true), v.getUint16(at + 6, true), v, at + 10);
+    else if (type === 0x3A) {
+      const sound = / dspOutput=(\w+),(\w+)/.exec(new TextDecoder().decode(d.subarray(at + 4, at + size)));
+      if (set.sound && sound?.slice(1).includes("2")) notice("The console's sound is set to Surround. Stereo sounds better here: System Settings > Other Settings > Sound.", 15);
+    }
+    else if (type === 0x43 && d[at + 2] === 2) notice("Remote control is not available. Is InputRedirection on in the Rosalina menu (L + Down + Select)? Turn it off there.");
+    at += size;
+  }
+  buffer = at === d.length ? new Uint8Array(0) : d.slice(at);
+}
+
+// ---------------------------------------------------------------- Controls
+
+const PAD_BITS = { A: 0, B: 1, SELECT: 2, START: 3, RIGHT: 4, LEFT: 5, UP: 6, DOWN: 7, R: 8, L: 9, X: 10, Y: 11 };
+const IR_BITS = { ZR: 1, ZL: 2 };
+const KEYS = { KeyL: "A", KeyK: "B", KeyI: "X", KeyJ: "Y", KeyQ: "L", KeyE: "R", Digit1: "ZL", Digit3: "ZR", Enter: "START", Backspace: "SELECT", Home: "HOME" };
+const ARROWS = { ArrowLeft: "LEFT", ArrowRight: "RIGHT", ArrowDown: "DOWN", ArrowUp: "UP" };
+const MOVE = ["KeyW", "KeyA", "KeyS", "KeyD"];
+const isConsoleKey = code => code in KEYS || code in ARROWS || MOVE.includes(code);
+
+const held = new Set();          // keys, by their place on the keyboard
+const touched = new Map();       // pointer -> on-screen button
+let pen = null, stick = [0, 0], dpadHeld = [];  // the stylus; the on-screen circle pad and D-pad
+
+function releaseAll() {
+  held.clear();
+  touched.clear();
+  pen = null;
+  stick = [0, 0];
+  dpadHeld = [];
+  for (const b of document.querySelectorAll("#pad .down")) b.classList.remove("down");
+}
+
+// The 20 bytes of InputRedirection, see input_state() in streaming.py
+function inputState(buttons, touch, circle, cstick, home) {
+  const out = new DataView(new ArrayBuffer(21));
+  let pad = 0xFFF, ir = 0;
+  for (const b of buttons) if (b in PAD_BITS) pad &= ~(1 << PAD_BITS[b]); else if (b in IR_BITS) ir |= 1 << IR_BITS[b];
+  let ts = 0x2000000, cp = 0x7FF7FF, c = 0x80800081;
+  if (touch) ts = 1 << 24 | (touch[1] * 0xFFF / 240 | 0) << 12 | (touch[0] * 0xFFF / 320 | 0);
+  if (circle[0] || circle[1]) cp = Math.trunc(circle[1] * 0x5D0 + 0x800) << 12 | Math.trunc(circle[0] * 0x5D0 + 0x800);
+  if (cstick[0] || cstick[1] || ir) { // the C-stick's axes are rotated by 45 degrees
+    const s = 0.7071 * 0x7F, byte = n => Math.max(0, Math.min(255, Math.trunc(n + 0x80)));
+    c = (byte((cstick[1] - cstick[0]) * s) << 24 | byte((cstick[0] + cstick[1]) * s) << 16 | ir << 8 | 0x81) >>> 0;
+  }
+  out.setUint8(0, 0x35);
+  [pad, ts, cp, c, home ? 1 : 0].forEach((n, i) => out.setUint32(1 + 4 * i, n, true));
+  return new Uint8Array(out.buffer);
+}
+const neutralInput = inputState([], null, [0, 0], [0, 0], false);
+const same = (a, b) => a.every((n, i) => n === b[i]);
+let lastInput = neutralInput, lastInputTime = 0;
+
+function sendInput(state) {
+  lastInput = state;
+  lastInputTime = performance.now();
+  if (connected && socket?.readyState === 1) socket.send(state);
+}
+
+const axis = (x, y) => x && y ? [x * 0.7071, y * 0.7071] : [x, y];
+function round(x, y) { // a controller's stick: round dead zone, up positive
+  const size = Math.hypot(x, y);
+  return size <= 0.15 ? [0, 0] : [x, -y].map(n => n * Math.min(1, (size - 0.15) / 0.8) / size);
+}
+
+// By position: the lower button is B on the console. Browsers number the buttons the same way for all controllers
+const PAD_BUTTONS = ["B", "A", "Y", "X", "L", "R", "ZL", "ZR", "SELECT", "START", "", "", "UP", "DOWN", "LEFT", "RIGHT", "HOME"];
+let padName = "";
+function readPads() {
+  const found = { buttons: [], circle: [0, 0], cstick: [0, 0] };
+  let name = "";
+  for (const p of navigator.getGamepads?.() || []) {
+    if (!p?.connected || p.mapping !== "standard") continue;
+    name ||= p.id;
+    p.buttons.forEach((b, i) => { if ((i === 6 || i === 7 ? b.value > 0.36 : b.pressed) && PAD_BUTTONS[i]) found.buttons.push(PAD_BUTTONS[i]); });
+    const l = round(p.axes[0], p.axes[1]), r = round(p.axes[2], p.axes[3]);
+    if (l[0] || l[1]) found.circle = l;
+    if (r[0] || r[1]) found.cstick = r;
+  }
+  if (name !== padName) { padName = name; if (!$("mapping").hidden) showMapping(); }
+  return found;
+}
+
+function readInput() {
+  const pads = readPads();
+  if (!set.control || !connected || panelOpen()) { if (!same(lastInput, neutralInput)) sendInput(neutralInput); return; }
+  const k = code => held.has(code) ? 1 : 0, shift = k("ShiftLeft") || k("ShiftRight");
+  let buttons = [...pads.buttons, ...touched.values(), ...dpadHeld], circle = pads.circle, cstick = pads.cstick;
+  for (const code in KEYS) if (k(code)) buttons.push(KEYS[code]);
+  const arrows = axis(k("ArrowRight") - k("ArrowLeft"), k("ArrowUp") - k("ArrowDown")), wasd = axis(k("KeyD") - k("KeyA"), k("KeyW") - k("KeyS"));
+  if (shift && (arrows[0] || arrows[1])) cstick = arrows;
+  if (!shift) for (const code in ARROWS) if (k(code)) buttons.push(ARROWS[code]);
+  if (wasd[0] || wasd[1]) circle = wasd;
+  if (stick[0] || stick[1]) circle = stick;
+  if (set.swap) {
+    const has = b => buttons.includes(b) ? 1 : 0, other = axis(has("RIGHT") - has("LEFT"), has("UP") - has("DOWN"));
+    buttons = buttons.filter(b => !["LEFT", "RIGHT", "UP", "DOWN"].includes(b));
+    const size = Math.hypot(...circle); // 8 directions of 45 degrees each
+    if (size >= 0.4) for (const [n, low, high] of [[circle[0], "LEFT", "RIGHT"], [circle[1], "DOWN", "UP"]])
+      if (Math.abs(n) > 0.3827 * size) buttons.push(n > 0 ? high : low);
+    circle = other;
+  }
+  const state = inputState(buttons, pen, circle, cstick, buttons.includes("HOME"));
+  // The console releases everything after 1 s without news
+  if (!same(state, lastInput) || !same(state, neutralInput) && performance.now() - lastInputTime > 200) sendInput(state);
+}
+
+// Keyboard
+const next = (list, value, step) => list[(list.indexOf(value) + step + list.length) % list.length];
+const HOTKEYS = {
+  tab: () => change("control", !set.control), f3: () => change("swap", !set.swap), m: () => change("sound", !set.sound),
+  v: d => change("volume", Math.max(0, Math.min(100, set.volume + 10 * d))),
+  r: d => change("topFps", FPS[Math.max(0, Math.min(6, FPS.indexOf(set.topFps) + d))]),
+  f: d => change("bottomFps", FPS[Math.max(0, Math.min(6, FPS.indexOf(set.bottomFps) + d))]),
+  t: d => change("topQuality", Math.max(5, Math.min(100, set.topQuality + 5 * d))),
+  g: d => change("bottomQuality", Math.max(5, Math.min(100, set.bottomQuality + 5 * d))),
+  x: d => change("screens", next([3, 1, 2], set.screens, d)), n: d => change("layout", next(["auto", "side", "stacked"], set.layout, d)),
+  y: () => change("auto", !set.auto), p: () => change("smooth", !set.smooth), o: () => change("status", !set.status),
+};
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey) return; // a shortcut of the browser
+  const key = e.key.toLowerCase();
+  if (key === "escape") { if (panelOpen()) openPanel(null); return; }
+  if (key === "h" || key === "f1") {
+    e.preventDefault();
+    const id = e.shiftKey ? "mapping" : "settings";
+    if (!e.repeat) openPanel($(id).hidden ? id : null);
+    return;
+  }
+  if (panelOpen()) {
+    if (key === "tab" || e.target.matches?.("select, input[type=range]")) return; // moves through the settings
+  } else {
+    if (e.code.startsWith("Shift")) held.add(e.code);
+    if (set.control && isConsoleKey(e.code)) { held.add(e.code); e.preventDefault(); return; }
+  }
+  // Letters by what is on the key, on keyboards without Latin letters by their place
+  const letter = /^[^\x00-\x7f]$/.test(key) && e.code.startsWith("Key") ? e.code[3].toLowerCase() : key;
+  if (Object.hasOwn(HOTKEYS, letter)) { e.preventDefault(); if (!e.repeat || "vtg".includes(letter)) HOTKEYS[letter](e.shiftKey ? -1 : 1); }
+});
+addEventListener("keyup", e => { held.delete(e.code); if (e.key === "Meta") held.clear(); }); // macOS: no keyup while Cmd is held
+addEventListener("blur", releaseAll);
+document.addEventListener("visibilitychange", () => { if (document.hidden) { releaseAll(); sendInput(neutralInput); } });
+addEventListener("contextmenu", e => e.preventDefault());
+
+// The stylus: mouse or finger on the bottom screen
+let penPointer = null;
+function movePen(e) {
+  const r = view.bottom.getBoundingClientRect();
+  pen = [(e.clientX - r.left) * 320 / r.width, (e.clientY - r.top) * 240 / r.height].map((n, i) => Math.max(0, Math.min(i ? 239 : 319, Math.floor(n))));
+}
+view.bottom.addEventListener("pointerdown", e => {
+  if (penPointer !== null || e.button || !set.control) return;
+  penPointer = e.pointerId;
+  view.bottom.setPointerCapture(e.pointerId);
+  movePen(e);
+});
+view.bottom.addEventListener("pointermove", e => { if (e.pointerId === penPointer) movePen(e); });
+for (const type of ["pointerup", "pointercancel"]) view.bottom.addEventListener(type, e => {
+  if (e.pointerId !== penPointer) return;
+  penPointer = null;
+  readInput(); // a tap may be shorter than one picture
+  setTimeout(() => { if (penPointer === null) pen = null; }, 60);
+});
+
+// On-screen buttons: [name, text, class, place in portrait, in landscape]; places from the nearest corner, "l" or "r"
+const PAD = [
+  ["A", "A", "round", "r", 8, 98, 8, 98], ["B", "B", "round", "r", 58, 50, 58, 50], ["X", "X", "round", "r", 58, 146, 58, 146], ["Y", "Y", "round", "r", 108, 98, 108, 98],
+  ["L", "L", "long", "l", 8, 204, 8, 0, 1], ["ZL", "ZL", "long", "l", 76, 204, 76, 0, 1], ["R", "R", "long", "r", 8, 204, 8, 48, 1], ["ZR", "ZR", "long", "r", 76, 204, 76, 48, 1],
+  ["SELECT", "SELECT", "long", "l", 8, 0, 8, 0], ["HOME", "HOME", "long", "l", 76, 0, 76, 0], ["START", "START", "long", "r", 8, 0, 8, 0],
+];
+const padButtons = PAD.map(([name, text, kind]) => {
+  const b = Object.assign(document.createElement("button"), { textContent: text, className: kind, tabIndex: -1 });
+  b.onpointerdown = e => { e.preventDefault(); b.setPointerCapture(e.pointerId); touched.set(e.pointerId, name); b.classList.add("down"); };
+  b.onpointerup = b.onpointercancel = e => { const id = e.pointerId; setTimeout(() => touched.delete(id), 40); b.classList.remove("down"); };
+  $("pad").append(b);
+  return b;
+});
+const stickBox = Object.assign(document.createElement("div"), { id: "stick" }), knob = document.createElement("i");
+stickBox.append(knob);
+$("pad").append(stickBox);
+function moveStick(e) {
+  const r = stickBox.getBoundingClientRect();
+  let x = (e.clientX - r.left - r.width / 2) / 34, y = (e.clientY - r.top - r.height / 2) / 34;
+  const size = Math.hypot(x, y);
+  if (size > 1) { x /= size; y /= size; }
+  stick = size < 0.12 ? [0, 0] : [x, -y];
+  knob.style.transform = `translate(${x * 26}px, ${y * 26}px)`;
+}
+stickBox.onpointerdown = e => { e.preventDefault(); stickBox.setPointerCapture(e.pointerId); moveStick(e); };
+stickBox.onpointermove = e => { if (stickBox.hasPointerCapture(e.pointerId)) moveStick(e); };
+stickBox.onpointerup = stickBox.onpointercancel = () => { stick = [0, 0]; knob.style.transform = ""; };
+
+const dpad = Object.assign(document.createElement("div"), { id: "dpad" });
+dpad.innerHTML = '<svg viewBox="0 0 92 92"><rect x="34" y="34" width="24" height="24"/>' +
+  [["UP", 0], ["RIGHT", 90], ["DOWN", 180], ["LEFT", 270]].map(([n, a]) => `<path data-d="${n}" d="M34 34V12a4 4 0 0 1 4-4h16a4 4 0 0 1 4 4v22z" transform="rotate(${a} 46 46)"/>`).join("") + "</svg>";
+$("pad").append(dpad);
+function setDpad(directions) {
+  dpadHeld = directions;
+  for (const p of dpad.querySelectorAll("path")) p.classList.toggle("down", directions.includes(p.dataset.d));
+}
+function moveDpad(e) { // 8 directions
+  const r = dpad.getBoundingClientRect(), x = e.clientX - r.left - r.width / 2, y = e.clientY - r.top - r.height / 2, size = Math.hypot(x, y), d = [];
+  if (size > 9) {
+    if (Math.abs(x) > 0.3827 * size) d.push(x > 0 ? "RIGHT" : "LEFT");
+    if (Math.abs(y) > 0.3827 * size) d.push(y > 0 ? "DOWN" : "UP");
+  }
+  setDpad(d);
+}
+dpad.onpointerdown = e => { e.preventDefault(); dpad.setPointerCapture(e.pointerId); moveDpad(e); };
+dpad.onpointermove = e => { if (dpad.hasPointerCapture(e.pointerId)) moveDpad(e); };
+dpad.onpointerup = dpad.onpointercancel = () => setTimeout(() => setDpad([]), 40);
+
+function layoutPad(visible, portrait) {
+  $("pad").hidden = !visible;
+  const at = (el, side, x, y, fromTop) => { el.style.cssText = `${side === "l" ? "left" : "right"}:calc(${x}px + env(safe-area-inset-${side === "l" ? "left" : "right"}));` +
+    (fromTop ? `top:${y + 8}px` : `bottom:calc(${y + 12}px + env(safe-area-inset-bottom))`); };
+  PAD.forEach(([, , , side, px, py, lx, ly, top], i) => portrait ? at(padButtons[i], side, px, py) : at(padButtons[i], side, lx, ly, top));
+  // Side by side in portrait, one above the other at the left side in landscape
+  at(stickBox, "l", portrait ? 8 : 6, portrait ? 78 : 146);
+  at(dpad, "l", portrait ? 106 : 52, portrait ? 78 : 48);
+}
+
+function showMapping() {
+  const nintendo = /057e|nintendo|switch|joy-con/i.test(padName), sony = /054c|playstation|dualshock|dualsense/i.test(padName);
+  const kind = !padName ? ["no controller"] : nintendo ? ["Nintendo controller", "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-", "Home"]
+    : sony ? ["PlayStation controller", "Circle", "Cross", "Triangle", "Square", "L1", "R1", "L2", "R2", "Options", "Share", "PS"]
+    : ["Xbox controller", "B", "A", "Y", "X", "LB", "RB", "LT", "RT", "Menu", "View", "Xbox"];
+  const n = i => kind[i] || "", s = t => padName ? t : "", swap = set.swap;
+  const rows = [["Keyboard", "Console", kind[0]], ["W A S D", swap ? "D-pad" : "circle pad", s("left stick")], ["← ↑ → ↓", swap ? "circle pad" : "D-pad", s("D-pad")],
+    ["Shift + arrows", "C-stick", s("right stick")], ["L", "A", n(1)], ["K", "B", n(2)], ["I", "X", n(3)], ["J", "Y", n(4)], ["Q", "L", n(5)], ["E", "R", n(6)],
+    ["1", "ZL", n(7)], ["3", "ZR", n(8)], ["Enter", "START", n(9)], [mac ? "Delete" : "Backspace", "SELECT", n(10)], [mac ? "Home, Fn + \u2190" : "Home", "HOME", n(11)], ["Mouse, finger", "stylus, on the bottom screen", ""]];
+  const table = document.createElement("table");
+  rows.forEach((r, i) => { const tr = table.insertRow(); for (const c of r) tr.append(Object.assign(document.createElement(i ? "td" : "th"), { textContent: c })); });
+  const note = document.createElement("p");
+  note.style.color = "var(--grey)";
+  note.textContent = "Letters are places on a US keyboard: other layouts use the keys at the same places." +
+    (navigator.getGamepads ? " Controllers show up after a button is pressed on them." : " This browser does not allow controllers here.");
+  $("mapping").lastElementChild.replaceChildren(table, note);
+}
+
+showSettings();
+message("Connecting...", "to the console");
+connect();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
