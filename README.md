@@ -20,7 +20,8 @@ You need a New 3DS or New 2DS with Luma 13.0 or newer, and Python installed on y
    ./venv/bin/python streaming.py
    ```
 
-   The next time, only the last line is needed. On Windows, use `python` instead of `python3` and `venv\Scripts\`
+   The next time, only the last line is needed.
+   On Windows, use `python` instead of `python3` and `venv\Scripts\`
    instead of `./venv/bin/`.
 
 If the console is not found, add `--ip` and the address that the app shows.
@@ -36,7 +37,10 @@ If the console is not found, add `--ip` and the address that the app shows.
 | Return, Backspace, Home | START, SELECT, HOME |
 | Mouse on the bottom screen | stylus |
 
-Game controllers work, too. **H** opens the settings, **Shift+H** shows all buttons. More options:
+Controller input is also supported  
+**H** opens the settings  
+**Shift+H** shows button mappings  
+More options:
 `./venv/bin/python streaming.py --help`.
 
 ![The settings of the viewer](docs/settings.png)
