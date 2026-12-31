@@ -40,7 +40,7 @@ GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
 ROMFS		:=	romfs
 APP_TITLE	:=	Telescope3DS
-APP_DESCRIPTION	:=	Watch and control this console on a computer
+APP_DESCRIPTION	:=	Play 3DS games from the comfort of your PC
 APP_AUTHOR	:=	Telescope3DS
 ICON		:=	icon.png
 MODULE	:=	../module
@@ -179,9 +179,12 @@ all: module $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
 
 # The same app as an installable title. banner.bnr was made from banner.png with bannertool:
 #   bannertool makebanner -i banner.png -a silence.wav -o banner.bnr
+# logo.bcma.lz is the picture shown while the app starts: makerom's homebrew logo with our own
+# pictures (telescope, stars, night sky), made with tools/logo.py of 3ds-recorder (MIT, see docs/LICENSE-3ds-recorder.txt). It is signed;
+# the HOME menu crashes if the signature is wrong, so don't edit the file.
 .PHONY: cia
 cia: all
-	@makerom -f cia -target t -exefslogo -major 1 -minor 0 -micro 0 -rsf cia.rsf -elf $(TARGET).elf \
+	@makerom -f cia -target t -exefslogo -logo logo.bcma.lz -major 1 -minor 0 -micro 0 -rsf cia.rsf -elf $(TARGET).elf \
 		-icon $(TARGET).smdh -banner banner.bnr -o $(TARGET).cia
 	@echo built ... $(TARGET).cia
 
