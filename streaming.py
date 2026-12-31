@@ -1135,8 +1135,11 @@ def viewer(args):
     try:
         import pygame
     except ImportError:
-        sys.exit("The viewer needs pygame: python3 -m venv ~/.venvs/3ds && ~/.venvs/3ds/bin/pip install pygame-ce\n"
-                 "then run it with ~/.venvs/3ds/bin/python streaming.py")
+        activate = "venv\\Scripts\\activate" if os.name == "nt" else "source venv/bin/activate"
+        python = "python" if os.name == "nt" else "python3"
+        sys.exit("The viewer needs pygame-ce. Install it once in a virtual environment:\n\n"
+                 f"  {python} -m venv venv\n  {activate}\n  pip install pygame-ce\n\n"
+                 f"and start the viewer in it. The next time, only run \"{activate}\" before.")
 
     # Controller buttons by position, also on controllers with Nintendo's layout
     os.environ.setdefault("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0")

@@ -10,3 +10,4 @@ romfs/
 __pycache__/
 .DS_Store
 *.swp
+venv/
