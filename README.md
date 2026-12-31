@@ -7,7 +7,7 @@ Picture, sound and remote control for the **New 3DS / New 2DS**, on an unmodifie
 
 ## Setup
 
-You need Luma3DS 13.0 or newer on the SD card, and Python 3 on the computer.
+You need Luma 13.0 or newer and Python installed on your computer.
 
 1. Hold **SELECT** while switching the console on, turn on **"Enable loading external FIRMs and modules"** and
    press **START**.
