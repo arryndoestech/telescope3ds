@@ -21,7 +21,10 @@ static inline bool isServiceUsable(const char *name)
 
 s32 miniSocRefCount = 0;
 static u32 socContextAddr = 0x08000000;
-static u32 socContextSize = 0x100000; // room for large socket buffers (SO_SNDBUF)
+// From the SYSTEM region, like the encoders' buffers. Small, because the Internet
+// Browser takes nearly all of that memory and stops with an error if there is not
+// enough: with 0x100000 here it crashed while a viewer was connected.
+static u32 socContextSize = 0x60000; // as in Rosalina
 static Handle miniSocHandle;
 static Handle miniSocMemHandle;
 static bool exclusiveStateEntered = false;

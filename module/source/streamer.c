@@ -2466,6 +2466,15 @@ static int appendProfile(char *text, int n, int cap)
                   (long)clk, (long)l2, (int)boostActive, (unsigned long)boostRes, (unsigned long)boostLockRes);
     if(n >= cap)
         return n;
+    // Memory (KB) that the Internet Browser and other applets need, too
+    s64 usedSystem = 0, usedBase = 0;
+    svcGetSystemInfo(&usedSystem, 0, 2);
+    svcGetSystemInfo(&usedBase, 0, 3);
+    n += snprintf(text + n, (size_t)(cap - n), " systemFreeKB=%ld baseFreeKB=%ld",
+                  (long)(((s64)OS_KernelConfig->memregion_sz[1] - usedSystem) / 1024),
+                  (long)(((s64)OS_KernelConfig->memregion_sz[2] - usedBase) / 1024));
+    if(n >= cap)
+        return n;
     n += snprintf(text + n, (size_t)(cap - n), " legacy=%d clockOverheadNsX1000=%lu", (int)legacyPipeline,
                   (unsigned long)((u64)clockOverheadTicks * 1000000000ULL / SYSCLOCK_ARM11));
     for(u32 i = 0; i < lastNumEncoders && n < cap; i++)
