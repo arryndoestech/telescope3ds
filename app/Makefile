@@ -177,6 +177,14 @@ module:
 all: module $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
+# The same app as an installable title. banner.bnr was made from banner.png with bannertool:
+#   bannertool makebanner -i banner.png -a silence.wav -o banner.bnr
+.PHONY: cia
+cia: all
+	@makerom -f cia -target t -exefslogo -major 1 -minor 0 -micro 0 -rsf cia.rsf -elf $(TARGET).elf \
+		-icon $(TARGET).smdh -banner banner.bnr -o $(TARGET).cia
+	@echo built ... $(TARGET).cia
+
 $(BUILD):
 	@mkdir -p $@
 
@@ -193,7 +201,7 @@ endif
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(GFXBUILD) $(ROMFS)
+	@rm -fr $(BUILD) $(TARGET).3dsx $(TARGET).cia $(OUTPUT).smdh $(TARGET).elf $(GFXBUILD) $(ROMFS)
 
 #---------------------------------------------------------------------------------
 $(GFXBUILD)/%.t3x	$(BUILD)/%.h	:	%.t3s

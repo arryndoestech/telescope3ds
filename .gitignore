@@ -3,6 +3,7 @@ romfs/
 *.3dsx
 *.smdh
 *.cxi
+*.cia
 *.elf
 *.lst
 *.map

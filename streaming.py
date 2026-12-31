@@ -1,34 +1,19 @@
 #!/usr/bin/env python3
-"""Client for the Telescope3DS sysmodule (New 3DS screen streaming).
+"""Viewer for Telescope3DS: watch, hear and control a New 3DS over Wi-Fi.
 
-The console pushes JPEG frames (see the protocol description at the top of
-module/source/streamer.c), over TCP by default or over UDP.
-
-  streaming.py --ip IP                                 # both screens, next to each other
-  streaming.py --ip IP --screens top                   # only the top screen
-  streaming.py --ip IP --stacked                       # top above bottom, as on the console
-  streaming.py --ip IP -q 70                           # JPEG quality 70 (default 85)
+  streaming.py --ip IP                         # both screens, next to each other
+  streaming.py --ip IP --screens top           # only the top screen
+  streaming.py --ip IP --stacked               # top above bottom, as on the console
+  streaming.py --ip IP -q 70                   # JPEG quality 70 (default 85)
   streaming.py --ip IP -q 70 --bottom-quality 50
-  streaming.py --ip IP --bottom-fps 15                 # a map: leaves more room for the top screen
-  streaming.py --ip IP --no-control                    # only watch: keyboard, mouse, controllers don't reach the console
-  streaming.py --ip IP --no-audio                      # without sound (key M)
-  streaming.py --ip IP --chroma-quality 65             # less color detail, ~8% smaller frames
-  streaming.py --ip IP --no-delta                      # always send whole frames
-  streaming.py --ip IP --no-split                      # never split the top screen between two encoders
-  streaming.py --ip IP --min-quality 50                # automatic quality, but never below 50
-  streaming.py --ip IP --no-auto-quality               # fixed quality
-  streaming.py --ip IP --udp                           # frames over UDP (lossy)
-  streaming.py --ip IP --bench                         # headless: link + streaming benchmarks
+  streaming.py --ip IP --bottom-fps 15         # a map: leaves more room for the top screen
+  streaming.py --ip IP --no-control            # only watch: keyboard, mouse, controllers don't reach the console
+  streaming.py --ip IP --no-audio              # without sound (key M)
+  streaming.py --expert --help                 # also the advanced options
 
-By default (TCP) the console sends only the 16x16 blocks that changed, plus
-regular full frames; the viewer pastes them onto its copy of each screen.
-
-Automatic quality (default; --no-auto-quality or key Y to turn it off): when the Wi-Fi link is the
-bottleneck, the console picks the quality of every frame (between --min-quality
-and the quality you set) so that its size fits the speed of the link at the
-frame rate limit: a lower --top-fps gives sharper frames. --quality-steps brings
-back the older way (steps every 500 ms). With both screens, the bottom screen gets priority
-while it is below --bottom-min-fps (default 15, 0 = off).
+Quality: -q and the settings are the upper limit. When the Wi-Fi link is the
+bottleneck, the console lowers the quality of the images so that they fit the speed of the link at
+the frame rate limit: a lower --top-fps gives sharper images.
 
 Frame rate limits: --top-fps (default 60) and --bottom-fps (default 30), at most; 60 = no limit.
 A still screen costs nothing at any setting.
@@ -57,13 +42,41 @@ of them is a button of the console, on QWERTY, QWERTZ and AZERTY.
       R/T top screen: frame rate limit / quality higher, F/G below them: the same for the bottom
       screen, V volume up, B bigger window; with Shift lower, down, smaller.
       M sound on/off, X both screens/top/bottom, N next layout (side by side, separate windows,
-      stacked), Tab remote control on/off, Y automatic quality, P smooth motion,
-      C core 2 for the bottom screen (when free), U toggle UDP/TCP, O status texts,
-      F3 swap D-pad and circle pad, F2 console info in the terminal, Esc quit.
+      stacked), Tab remote control on/off,
+      F3 swap D-pad and circle pad, Esc quit.
 
 Sound (default; --no-audio or key M turns it off): the mix of the console's sound processor,
-compressed to about 35 KB/s (--audio pcm: uncompressed, 131 KB/s). Old sound hardware that a few
+compressed to about 35 KB/s. Old sound hardware that a few
 programs use directly (CSND) is not in it.
+
+Needs pygame (pygame-ce is recommended).
+"""
+import argparse, array, collections, ctypes, io, os, re, select, socket, struct, sys, threading, time
+
+# With --expert --help, after the text above
+EXPERT_DOC = """
+Advanced (--expert). The options work without --expert, too, but its settings and keys do not:
+      Y automatic quality, P smooth motion, C core 2 (when free), U toggle UDP/TCP, O status texts,
+      F2 console info in the terminal.
+
+  streaming.py --ip IP --chroma-quality 65     # less color detail, ~8% smaller frames
+  streaming.py --ip IP --no-auto-quality       # fixed quality
+  streaming.py --ip IP --no-smooth             # images as soon as they arrive: about 10 ms less delay, uneven
+  streaming.py --ip IP --min-quality 50        # automatic quality, but never below 50
+  streaming.py --ip IP --no-delta              # always send whole frames
+  streaming.py --ip IP --no-split              # never split the top screen between two encoders
+  streaming.py --ip IP --udp                   # frames over UDP (lossy)
+  streaming.py --ip IP --bench                 # headless: link + streaming benchmarks
+
+The console pushes JPEG frames (see the protocol description at the top of
+module/source/streamer.c), over TCP by default or over UDP. By default (TCP) it sends only the
+16x16 blocks that changed, plus regular full frames; the viewer pastes them onto its copy of each screen.
+
+Automatic quality picks the quality of every frame between --min-quality and the quality you set.
+--quality-steps brings back the older way (steps every 500 ms). With both screens, the bottom screen
+gets priority while it is below --bottom-min-fps (default 15, 0 = off).
+
+Sound: --audio pcm sends it uncompressed (131 KB/s).
 
 Core 2 (default; --no-core2 or key C): with both screens, the bottom screen is
 encoded on the New 3DS's core 2 while no other thread uses that core (games
@@ -72,9 +85,8 @@ Split mode (default; --no-split): while core 2 is free, a second encoder runs
 there and the two share the top screen, each encoding one half (the console
 sends the halves as separate frames, the viewer pastes them together); with
 both screens they also share the bottom screen.
-Needs pygame for the viewer (and Pillow, optional, for --bench decoding).
+--bench needs Pillow for decoding (optional).
 """
-import argparse, array, collections, ctypes, io, os, re, select, socket, struct, sys, threading, time
 
 PORT = 4957
 WELCOME = b"Connection was accepted!\x00"
@@ -1415,9 +1427,10 @@ def viewer(args):
 
     KEYS = {pygame.K_TAB: "control", pygame.K_m: "sound", pygame.K_v: "volume", pygame.K_r: "top fps",
             pygame.K_f: "bottom fps", pygame.K_t: "top quality", pygame.K_g: "bottom quality",
-            pygame.K_y: "auto quality", pygame.K_x: "screens", pygame.K_n: "layout", pygame.K_b: "size",
-            pygame.K_p: "smooth", pygame.K_c: "core 2", pygame.K_u: "transport", pygame.K_o: "status",
-            pygame.K_F2: "info", pygame.K_F3: "swap"}
+            pygame.K_x: "screens", pygame.K_n: "layout", pygame.K_b: "size",
+            pygame.K_F3: "swap"}
+    if args.expert:
+        KEYS |= {pygame.K_y: "auto quality", pygame.K_p: "smooth", pygame.K_c: "core 2", pygame.K_u: "transport", pygame.K_o: "status", pygame.K_F2: "info"}
 
     def setting_rows():
         """The rows of the panel."""
@@ -1437,6 +1450,12 @@ def viewer(args):
             fps = max_fps[scr]
             return steps(what, f"{fps} fps" if fps < 60 else "no limit", fps > FPS_STEPS[0], fps < 60)
         q = "max. quality" if auto_q else "quality"
+        expert = [
+            ("Automatic quality", switch("auto quality", auto_q), "Y", "lowers the quality on slow Wi-Fi"),
+            ("Smooth motion", switch("smooth", smooth), "P", "even motion, about 10 ms more delay"),
+            ("Core 2", switch("core 2", core2), "C", "encode there too while it is free"),
+            ("UDP", switch("transport", udp), "U", "instead of TCP, loses images"),
+            ("Status texts", switch("status", show_overlay), "O", "frame rates, data rate and so on")] if args.expert else []
         return [
             ("Remote control", switch("control", control), "Tab", "keys, mouse, controllers go to the console"),
             ("Swap D-pad / circle", switch("swap", swapped), "F3", "arrows and WASD, D-pad and left stick"),
@@ -1446,15 +1465,11 @@ def viewer(args):
             ("Top: " + q, slider("top quality", quality[1], 5), "T  Shift+T", "of the images (JPEG)"),
             ("Bottom: frame rate", limit("bottom fps", 0), "F  Shift+F", "lower: more room for the top screen"),
             ("Bottom: " + q, slider("bottom quality", quality[0], 5), "G  Shift+G", "of the images (JPEG)"),
-            ("Automatic quality", switch("auto quality", auto_q), "Y", "lowers the quality on slow Wi-Fi"),
             ("Screens", choice("screens", screens, [(3, "both"), (1, "top"), (2, "bottom")]), "X", "which ones to show"),
             ("Layout", choice("layout", arrangement, [("side", "side by side"), ("stacked", "stacked"),
                                                       ("separate", "2 windows")]), "N", "of both screens"),
             ("Window size", steps("size", f"{scale}x", scale > 1, scale < 4), "B  Shift+B", "1x: the console's pixels"),
-            ("Smooth motion", switch("smooth", smooth), "P", "even motion, about 10 ms more delay"),
-            ("Core 2", switch("core 2", core2), "C", "encode there too while it is free"),
-            ("UDP", switch("transport", udp), "U", "instead of TCP, loses images"),
-            ("Status texts", switch("status", show_overlay), "O", "frame rates, data rate and so on"),
+            *expert,
             ("Gear icon", switch("gear", show_gear), "", "opens this panel; off: only with H"),
             ("Button mapping", ("button", "show", lambda: set_page(2)), "Shift+H", "of keyboard and controller")]
 
@@ -1709,21 +1724,29 @@ def viewer(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    expert = "--expert" in sys.argv[1:]
+    p = argparse.ArgumentParser(description=__doc__ + (EXPERT_DOC if expert else ""), allow_abbrev=False,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    def advanced(*names, help, **kw):
+        """An option that --help lists only together with --expert. It always works."""
+        p.add_argument(*names, help=help if expert else argparse.SUPPRESS, **kw)
     p.add_argument("--ip", required=True, help="address of the console, shown by the Telescope3DS app")
-    p.add_argument("--udp-port", type=int, default=4958, help="local UDP port for frames")
-    p.add_argument("--udp", action="store_true", help="receive frames over UDP instead of TCP (lossy)")
-    p.add_argument("--tcp", action="store_true", help="(default) receive frames over TCP")
+    p.add_argument("--expert", action="store_true",
+                   help="more settings and keys (automatic quality, smooth motion, core 2, UDP, status texts); with --help: also the advanced options")
+    advanced("--udp-port", type=int, default=4958, help="local UDP port for frames")
+    advanced("--udp", action="store_true", help="receive frames over UDP instead of TCP (lossy)")
+    advanced("--tcp", action="store_true", help="(default) receive frames over TCP")
     p.add_argument("-q", "--quality", type=int, default=85,
-                   help="JPEG quality (default 85; with automatic quality the upper limit)")
+             help="JPEG quality (default 85; with automatic quality the upper limit)")
     p.add_argument("--screens", choices=["top", "bottom", "both"], default="both",
                    help="screens to show (default both)")
     p.add_argument("--stacked", action="store_true", help="both screens: top above bottom instead of next to each other")
     p.add_argument("--side-by-side", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old command lines
     p.add_argument("--separate-windows", action="store_true", help="both screens: one window each")
     p.add_argument("--bottom-quality", type=int, default=0, help="JPEG quality of the bottom screen (default: -q)")
-    p.add_argument("--chroma-quality", type=int, default=0,
-                   help="JPEG quality of the color channels, at most (default: as -q); e.g. 65: ~8%% smaller "
+    advanced("--chroma-quality", type=int, default=0,
+             help="JPEG quality of the color channels, at most (default: as -q); e.g. 65: ~8%% smaller "
                         "frames, slightly less color detail")
     p.add_argument("--top-fps", type=int, default=60, help="top screen: at most this many frames/s (default 60 = no limit)")
     p.add_argument("--bottom-fps", type=int, default=30, help="bottom screen: the same (default 30)")
@@ -1735,40 +1758,38 @@ def main():
     p.add_argument("--controller", choices=["xbox", "playstation", "nintendo"],
                    help="button names to show in the help, if the detected kind of controller is wrong")
     p.add_argument("--no-audio", action="store_true", help="start without the console's sound (key M)")
-    p.add_argument("--audio", nargs="?", const="adpcm", default="adpcm", choices=["adpcm", "pcm"],
-                   help="how to send the sound: compressed (default, about 35 KB/s) or pcm (131 KB/s)")
+    advanced("--audio", nargs="?", const="adpcm", default="adpcm", choices=["adpcm", "pcm"],
+             help="how to send the sound: compressed (default, about 35 KB/s) or pcm (131 KB/s)")
     p.add_argument("--volume", type=int, default=50, help="volume of the sound, 0-100 (default 50; key V)")
     p.add_argument("--no-gear", action="store_true", help="never show the gear icon that opens the settings (key H does, too)")
-    p.add_argument("--no-delta", action="store_true", help="always send whole frames (no changed-block updates)")
-    p.add_argument("--no-split", action="store_true",
-                   help="never split the top screen between two encoders (by default it is, while core 2 is free)")
-    p.add_argument("--single-encoder", action="store_true",
-                   help="both screens: encode both on core 3, leaving core 1 to the console's network stack")
-    p.add_argument("--no-core2", action="store_true",
-                   help="both screens: keep the bottom screen's encoder on core 1 (by default it uses core 2 "
+    advanced("--no-delta", action="store_true", help="always send whole frames (no changed-block updates)")
+    advanced("--no-split", action="store_true",
+             help="never split the top screen between two encoders (by default it is, while core 2 is free)")
+    advanced("--single-encoder", action="store_true",
+             help="both screens: encode both on core 3, leaving core 1 to the console's network stack")
+    advanced("--no-core2", action="store_true",
+             help="both screens: keep the bottom screen's encoder on core 1 (by default it uses core 2 "
                         "while no game thread does)")
-    p.add_argument("--no-dma", action="store_true",
-                   help="copy the screens with the CPU instead of DMA from the game's process (diagnostic, slower)")
-    p.add_argument("--no-auto-quality", action="store_true",
+    advanced("--no-dma", action="store_true",
+             help="copy the screens with the CPU instead of DMA from the game's process (diagnostic, slower)")
+    advanced("--no-auto-quality", action="store_true",
                    help="fixed quality (by default the console lowers it when the Wi-Fi link can't keep up)")
     p.add_argument("--auto-quality", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old command lines
-    p.add_argument("--no-smooth", action="store_true",
+    advanced("--no-smooth", action="store_true",
                    help="show images as soon as they arrive (less delay) instead of evenly (key P)")
-    p.add_argument("--quality-steps", action="store_true",
-                   help="the older automatic quality: steps of 5 every 500 ms, not a size budget per frame")
-    p.add_argument("--min-quality", type=int, default=30, help="automatic quality: lowest quality (default 30)")
-    p.add_argument("--bottom-min-fps", type=int, default=15,
-                   help="both screens: bottom screen priority below this frame rate (default 15, 0 = off)")
-    p.add_argument("--sndbuf", type=int, default=0, help="console TCP send buffer in KiB, from the next connection on (default: 16, set by the console; more overflows its Wi-Fi queue: lost packets, freezes)")
+    advanced("--quality-steps", action="store_true",
+             help="the older automatic quality: steps of 5 every 500 ms, not a size budget per frame")
+    advanced("--min-quality", type=int, default=30, help="automatic quality: lowest quality (default 30)")
+    advanced("--bottom-min-fps", type=int, default=15,
+             help="both screens: bottom screen priority below this frame rate (default 15, 0 = off)")
+    advanced("--sndbuf", type=int, default=0, help="console TCP send buffer in KiB, from the next connection on (default: 16, set by the console; more overflows its Wi-Fi queue: lost packets, freezes)")
     p.add_argument("--scale", type=int, default=0, help="window size: 1-4 (default 2, or 1 if that is too wide for the display)")
-    p.add_argument("--no-boost", action="store_true", help="don't switch the CPU to 804 MHz")
-    p.add_argument("--bench", action="store_true", help="headless benchmark")
-    p.add_argument("--seconds", type=int, default=5, help="--bench: seconds per streaming run")
+    advanced("--no-boost", action="store_true", help="don't switch the CPU to 804 MHz")
+    advanced("--bench", action="store_true", help="headless benchmark")
+    advanced("--seconds", type=int, default=5, help="--bench: seconds per streaming run")
     args = p.parse_args()
     if not (1 <= args.top_fps <= 255 and 1 <= args.bottom_fps <= 255):
         p.error("--top-fps and --bottom-fps must be 1 to 255")
-    if len(sys.argv) == 2 and sys.argv[1] == "4":  # old invocation "streaming.py 4"
-        args = p.parse_args([])
     if args.bench:
         bench(args)
     else:

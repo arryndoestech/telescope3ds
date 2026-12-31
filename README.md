@@ -19,7 +19,7 @@ for the computer.
 
 - A New 3DS, New 3DS XL or New 2DS XL. The old models are not supported.
 - Luma3DS 13.0 or newer, started from the SD card (tested with 13.5)
-- The Homebrew Launcher
+- The Homebrew Launcher, or a CIA installer such as FBI
 - A computer on the same network with Python 3 and [pygame-ce](https://pyga.me). It has been used on macOS
   and Linux.
 
@@ -27,11 +27,13 @@ for the computer.
 
 **On the console**
 
-1. Copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
+1. Install the app, one of the two is enough:
+   - `telescope3ds.3dsx`: copy it to the folder `3ds` on the SD card. It appears in the Homebrew Launcher.
+   - `telescope3ds.cia`: install it with FBI or a similar tool. It appears on the HOME menu.
 2. Hold **SELECT** while switching the console on, turn on **"Enable loading external FIRMs and modules"** and
    press **START**.
-3. Start **Telescope3DS** in the Homebrew Launcher. It copies its module to the SD card, starts the server and
-   shows the console's address. You can close the app and play.
+3. Start **Telescope3DS**. It copies its module to the SD card if it is missing or from another version, starts
+   the server and shows the console's address. You can close the app and play.
 
 **On the computer**
 
@@ -43,7 +45,7 @@ python3 streaming.py --ip ADDRESS
 `ADDRESS` is the one the app shows, for example `192.168.1.20`.
 
 After switching the console on, open the app once to start the server again; it does not start by itself. In
-the app, **A** stops and starts it. To update, replace `telescope3ds.3dsx` and open the app.
+the app, **A** stops and starts it. To update, install the new version of the app and open it.
 
 If the sound mode of the console is Surround, switch it to Stereo for the best sound (System Settings > Other
 Settings > Sound).
@@ -70,7 +72,11 @@ These are places on a US keyboard; other layouts use the keys at the same places
 at the same places as on the console, the left stick is the circle pad and the right stick the C-stick.
 **F3** swaps the D-pad and the circle pad, **Tab** turns remote control off and on.
 
-Everything can also be set on the command line, see `python3 streaming.py --help`. Some examples:
+The settings that rarely need a change (automatic quality, smooth motion, core 2, UDP, status texts) appear with
+`--expert`.
+
+Everything can also be set on the command line, see `python3 streaming.py --help` (all options:
+`python3 streaming.py --expert --help`). Some examples:
 
 ```
 python3 streaming.py --ip ADDRESS --screens top      # only the top screen
@@ -94,13 +100,14 @@ python3 streaming.py --ip ADDRESS --bottom-fps 15    # leaves more room for the 
 
 ## Removing it
 
-Stop the server in the app, then delete `/3ds/telescope3ds.3dsx` and `/luma/sysmodules/0004013000006A02.cxi`
-from the SD card.
+Stop the server in the app. Delete `/3ds/telescope3ds.3dsx` from the SD card, or the title Telescope3DS with FBI or
+in the System Settings, and then `/luma/sysmodules/0004013000006A02.cxi`.
 
 ## Building
 
 You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) with the 3DS tools (devkitARM, libctru) and
-[makerom](https://github.com/3DSGuy/Project_CTR) in the `PATH`. `make` creates `telescope3ds.3dsx`.
+[makerom](https://github.com/3DSGuy/Project_CTR) in the `PATH`. `make` creates `telescope3ds.3dsx` and
+`telescope3ds.cia`.
 
 | Folder | |
 |---|---|
@@ -126,7 +133,7 @@ Telescope3DS began as a modification of [Luma3DS](https://github.com/LumaTeam/Lu
 contributors) and contains code from it, among others the network code and InputRedirection, whose hooks were
 mainly written by Stary. The files taken from Luma3DS have been changed. Screen streaming built into Luma3DS was
 done before in [Byebyesky's fork](https://github.com/Byebyesky/Luma3DS-Streaming-Fork). The way the app
-starts and stops the module follows [3ds-recorder](https://github.com/BolgarMaxym97/3ds-recorder) by
+starts and stops the module and the settings for the CIA follow [3ds-recorder](https://github.com/BolgarMaxym97/3ds-recorder) by
 BolgarMaxym97 ([MIT license](docs/LICENSE-3ds-recorder.txt)).
 
 The project as a whole is under the [GNU GPL version 3](LICENSE) or, at your option, any later version. Some

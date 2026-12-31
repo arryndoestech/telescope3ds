@@ -323,7 +323,7 @@ int main(void)
 
     bool ready = false;
     if(R_FAILED(romfsRes))
-        say(RED, "This app is damaged: copy it to the card again.");
+        say(RED, "This app is damaged: please install it again.");
     else if((ready = checkConsole()))
     {
         // Opening the app is all it takes after switching the console on. A
