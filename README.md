@@ -4,7 +4,7 @@ Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
 
 ## Setup
 
-You need Luma 13.0 or newer and Python installed on your computer.
+You need a New 3DS or New 2DS with Luma 13.0 or newer, and Python installed on your computer.
 
 1. Get the files from the [latest release](https://github.com/arryndoestech/telescope3ds/releases/latest).
    Install `telescope3ds.cia` with FBI, or copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
