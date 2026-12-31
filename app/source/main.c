@@ -1,3 +1,7 @@
+// Copyright (c) 2026 arryndoestech
+// withPm() follows 3ds-recorder, Copyright (c) 2026 BolgarMaxym97 (MIT, see docs/LICENSE-3ds-recorder.txt)
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /*
 *   Telescope3DS: starter app for the screen streamer on an unmodified Luma3DS.
 *

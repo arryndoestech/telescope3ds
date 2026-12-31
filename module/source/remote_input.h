@@ -1,3 +1,5 @@
+// Part of remote_input.c, same license (GPL version 3 or later)
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Remote control: the client's input is given to the console's input modules
 // (hid: buttons, touch screen, circle pad; ir: C-stick, ZL, ZR).
 #pragma once

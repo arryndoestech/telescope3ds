@@ -1,6 +1,7 @@
 /*
 *   This file is part of Luma3DS.
 *   Copyright (C) 2016-2026 Aurora Wright, TuxSH
+*   Copyright (c) 2026 arryndoestech
 *
 *   SPDX-License-Identifier: (MIT OR GPL-2.0-or-later)
 */

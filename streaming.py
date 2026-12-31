@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 arryndoestech
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Viewer for Telescope3DS: watch, hear and control a New 3DS over Wi-Fi.
 
   streaming.py                         # finds the console; both screens, next to each other
