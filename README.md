@@ -16,13 +16,12 @@ You need a New 3DS or New 2DS with Luma 13.0 or newer, and Python installed on y
 
    ```
    python3 -m venv venv
-   source venv/bin/activate
-   pip install pygame-ce
-   python3 streaming.py
+   ./venv/bin/pip install pygame-ce
+   ./venv/bin/python streaming.py
    ```
 
-   On Windows, use `python` instead of `python3` and `venv\Scripts\activate` for the second line. The next time,
-   only the second and the last line are needed.
+   The next time, only the last line is needed. On Windows, use `python` instead of `python3` and `venv\Scripts\`
+   instead of `./venv/bin/`.
 
 If the console is not found, add `--ip` and the address that the app shows.
 
@@ -38,7 +37,7 @@ If the console is not found, add `--ip` and the address that the app shows.
 | Mouse on the bottom screen | stylus |
 
 Game controllers work, too. **H** opens the settings, **Shift+H** shows all buttons. More options:
-`python3 streaming.py --help`.
+`./venv/bin/python streaming.py --help`.
 
 ![The settings of the viewer](docs/settings.png)
 
