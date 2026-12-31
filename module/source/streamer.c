@@ -3243,6 +3243,67 @@ static bool isNew3DSAllowed(int ctrl)
     return false;
 }
 
+// Discovery: the viewer asks the whole network with a UDP broadcast to
+// STREAMER_PORT, "T3DS?" u8 version u16 id. The answer is as long as the question
+// (nobody can use it to multiply traffic): "T3DS!" u8 inUse u16 id.
+static int discoveryFd = -1;
+
+static void openDiscovery(void)
+{
+    discoveryFd = socSocket(AF_INET, SOCK_DGRAM, 0);
+    if(discoveryFd < 0)
+    {
+        logPrintf("discovery: no socket (%d)", discoveryFd);
+        discoveryFd = -1;
+        return;
+    }
+    struct sockaddr_in addr = { 0 };
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(STREAMER_PORT);
+    addr.sin_addr.s_addr = INADDR_ANY; // broadcasts do not arrive at a socket bound to our address
+    if(socBind(discoveryFd, (struct sockaddr *)&addr, sizeof(addr)) != 0)
+    {
+        logPrintf("discovery: bind failed");
+        socClose(discoveryFd);
+        discoveryFd = -1;
+    }
+}
+
+static void closeDiscovery(void)
+{
+    if(discoveryFd >= 0)
+        socClose(discoveryFd);
+    discoveryFd = -1;
+}
+
+// Never blocks: reads only what poll reports
+static void answerDiscovery(bool inUse)
+{
+    for(u32 i = 0; i < 4 && discoveryFd >= 0; i++)
+    {
+        struct pollfd pfd = { .fd = discoveryFd, .events = POLLIN, .revents = 0 };
+        int r = socPoll(&pfd, 1, 0);
+        if(r == 0)
+            return;
+        u8 msg[16];
+        struct sockaddr_in from = { 0 };
+        socklen_t fromLen = sizeof(from);
+        ssize_t n = r > 0 && (pfd.revents & POLLIN) ?
+            socRecvfrom(discoveryFd, msg, sizeof(msg), 0, (struct sockaddr *)&from, &fromLen) : -1;
+        if(n < 0)
+        {
+            logPrintf("discovery: socket error");
+            closeDiscovery(); // the listen loop opens it again with the next listening socket
+            return;
+        }
+        if(n != 8 || memcmp(msg, "T3DS?", 5) != 0)
+            continue;
+        msg[4] = '!';
+        msg[5] = inUse;
+        socSendto(discoveryFd, msg, 8, 0, (struct sockaddr *)&from, sizeof(from));
+    }
+}
+
 static void streamerSession(int ctrl, const struct sockaddr_in *peer)
 {
     if(!isNew3DSAllowed(ctrl))
@@ -3258,6 +3319,7 @@ static void streamerSession(int ctrl, const struct sockaddr_in *peer)
 
     Session s = { .ctrl = ctrl, .peer = *peer, .udp = -1 };
     u32 generation = wakeGeneration;
+    u64 lastDiscovery = 0;
     for(;;)
     {
         gameHandleHousekeeping(false);
@@ -3270,6 +3332,11 @@ static void streamerSession(int ctrl, const struct sockaddr_in *peer)
         {
             logPrintf("session: the module is ending");
             break;
+        }
+        if(svcGetSystemTick() - lastDiscovery >= (u64)SYSCLOCK_ARM11 / 2)
+        {
+            lastDiscovery = svcGetSystemTick();
+            answerDiscovery(true);
         }
         if(!pumpCommands(&s, s.streaming ? 0 : 100))
             break;
@@ -3586,6 +3653,7 @@ static void streamerMain(void)
 
         streamerDiag.stage = 6;
         logPrintf("listening on port %u (fd %d)", (unsigned)STREAMER_PORT, listenFd);
+        openDiscovery();
 
         u32 generation = wakeGeneration;
         for(;;)
@@ -3598,8 +3666,11 @@ static void streamerMain(void)
             }
             if(serverOff())
                 break;
-            struct pollfd pfd = { .fd = listenFd, .events = POLLIN, .revents = 0 };
-            int r = socPoll(&pfd, 1, 1000);
+            struct pollfd pfds[2] = {
+                { .fd = listenFd, .events = POLLIN, .revents = 0 },
+                { .fd = discoveryFd, .events = POLLIN, .revents = 0 },
+            };
+            int r = socPoll(pfds, discoveryFd >= 0 ? 2 : 1, 1000);
             if(r < 0)
             {
                 logPrintf("listen loop: poll failed: %d", r);
@@ -3614,11 +3685,15 @@ static void streamerMain(void)
                 }
                 continue;
             }
-            if(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+            if(pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
             {
-                logPrintf("listen loop: socket error (revents %X)", (unsigned)pfd.revents);
+                logPrintf("listen loop: socket error (revents %X)", (unsigned)pfds[0].revents);
                 break;
             }
+            if(discoveryFd >= 0 && pfds[1].revents != 0)
+                answerDiscovery(false);
+            if(!(pfds[0].revents & POLLIN))
+                continue;
 
             struct sockaddr_in peer;
             socklen_t peerLen = sizeof(peer);
@@ -3643,6 +3718,7 @@ static void streamerMain(void)
                 break; // new send buffer size: re-create the listening socket
         }
 
+        closeDiscovery();
         socClose(listenFd);
         svcSleepThread(1 * 1000 * 1000 * 1000LL);
     }

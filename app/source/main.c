@@ -220,9 +220,10 @@ static void draw(bool ready, bool running, bool busy, u32 ip)
     {
         struct in_addr addr = { .s_addr = ip };
         if(ip != 0)
-            printf(" On your computer:\n\n   python3 streaming.py --ip %s\n\n", inet_ntoa(addr));
+            printf(" On your computer:\n\n   python3 streaming.py\n\n"
+                   " If it does not find this console, add:\n\n   --ip %s\n\n", inet_ntoa(addr));
         else
-            printf(" Waiting for Wi-Fi...\n\n\n\n");
+            printf(" Waiting for Wi-Fi...\n\n\n\n\n\n\n\n");
         printf(" You can close this app now. The server keeps\n"
                " running until you stop it here or switch the\n"
                " console off.\n\n"

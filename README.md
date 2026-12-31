@@ -39,10 +39,11 @@ for the computer.
 
 ```
 python3 -m pip install pygame-ce
-python3 streaming.py --ip ADDRESS
+python3 streaming.py
 ```
 
-`ADDRESS` is the one the app shows, for example `192.168.1.20`.
+The viewer searches the network for the console. If it does not find it, use the address that the app shows, for
+example `python3 streaming.py --ip 192.168.1.20`.
 
 After switching the console on, open the app once to start the server again; it does not start by itself. In
 the app, **A** stops and starts it. To update, install the new version of the app and open it.
@@ -79,10 +80,10 @@ Everything can also be set on the command line, see `python3 streaming.py --help
 `python3 streaming.py --expert --help`). Some examples:
 
 ```
-python3 streaming.py --ip ADDRESS --screens top      # only the top screen
-python3 streaming.py --ip ADDRESS --no-control       # only watch
-python3 streaming.py --ip ADDRESS --swap-dpad        # D-pad and circle pad swapped
-python3 streaming.py --ip ADDRESS --bottom-fps 15    # leaves more room for the top screen
+python3 streaming.py --screens top      # only the top screen
+python3 streaming.py --no-control       # only watch
+python3 streaming.py --swap-dpad        # D-pad and circle pad swapped
+python3 streaming.py --bottom-fps 15    # leaves more room for the top screen
 ```
 
 ## If something does not work
@@ -93,8 +94,10 @@ python3 streaming.py --ip ADDRESS --bottom-fps 15    # leaves more room for the 
   router, or lower the frame rate limits in the settings.
 - **"Remote control is not available":** InputRedirection is probably on. Turn it off in Luma's Rosalina menu.
   Don't switch InputRedirection on while you use the remote control here.
-- **The viewer cannot connect:** only one viewer can be connected at a time. Check that the app says "running"
-  and that both devices are on the same network.
+- **The viewer does not find the console or cannot connect:** check that the app says "running" and that both
+  devices are on the same network (guest networks often separate them). Try `--ip` with the address that the app
+  shows. Only one viewer can be connected at a time. On a Mac, the terminal needs the permission "Local Network"
+  (System Settings > Privacy & Security).
 - **No sound in an old homebrew program:** programs that use the old sound hardware (CSND) directly are not
   heard.
 

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Viewer for Telescope3DS: watch, hear and control a New 3DS over Wi-Fi.
 
-  streaming.py --ip IP                         # both screens, next to each other
-  streaming.py --ip IP --screens top           # only the top screen
-  streaming.py --ip IP --stacked               # top above bottom, as on the console
-  streaming.py --ip IP -q 70                   # JPEG quality 70 (default 85)
-  streaming.py --ip IP -q 70 --bottom-quality 50
-  streaming.py --ip IP --bottom-fps 15         # a map: leaves more room for the top screen
-  streaming.py --ip IP --no-control            # only watch: keyboard, mouse, controllers don't reach the console
-  streaming.py --ip IP --no-audio              # without sound (key M)
-  streaming.py --expert --help                 # also the advanced options
+  streaming.py                         # finds the console; both screens, next to each other
+  streaming.py --ip 192.168.1.20       # if it is not found: the address that the app shows
+  streaming.py --screens top           # only the top screen
+  streaming.py --stacked               # top above bottom, as on the console
+  streaming.py -q 70                   # JPEG quality 70 (default 85)
+  streaming.py -q 70 --bottom-quality 50
+  streaming.py --bottom-fps 15         # a map: leaves more room for the top screen
+  streaming.py --no-control            # only watch: keyboard, mouse, controllers don't reach the console
+  streaming.py --no-audio              # without sound (key M)
+  streaming.py --expert --help         # also the advanced options
 
 Quality: -q and the settings are the upper limit. When the Wi-Fi link is the
 bottleneck, the console lowers the quality of the images so that they fit the speed of the link at
@@ -51,7 +52,7 @@ programs use directly (CSND) is not in it.
 
 Needs pygame (pygame-ce is recommended).
 """
-import argparse, array, collections, ctypes, io, os, re, select, socket, struct, sys, threading, time
+import argparse, array, collections, ctypes, io, ipaddress, os, re, select, socket, struct, sys, threading, time
 
 # With --expert --help, after the text above
 EXPERT_DOC = """
@@ -59,14 +60,14 @@ Advanced (--expert). The options work without --expert, too, but its settings an
       Y automatic quality, P smooth motion, C core 2 (when free), U toggle UDP/TCP, O status texts,
       F2 console info in the terminal.
 
-  streaming.py --ip IP --chroma-quality 65     # less color detail, ~8% smaller frames
-  streaming.py --ip IP --no-auto-quality       # fixed quality
-  streaming.py --ip IP --no-smooth             # images as soon as they arrive: about 10 ms less delay, uneven
-  streaming.py --ip IP --min-quality 50        # automatic quality, but never below 50
-  streaming.py --ip IP --no-delta              # always send whole frames
-  streaming.py --ip IP --no-split              # never split the top screen between two encoders
-  streaming.py --ip IP --udp                   # frames over UDP (lossy)
-  streaming.py --ip IP --bench                 # headless: link + streaming benchmarks
+  streaming.py --chroma-quality 65     # less color detail, ~8% smaller frames
+  streaming.py --no-auto-quality       # fixed quality
+  streaming.py --no-smooth             # images as soon as they arrive: about 10 ms less delay, uneven
+  streaming.py --min-quality 50        # automatic quality, but never below 50
+  streaming.py --no-delta              # always send whole frames
+  streaming.py --no-split              # never split the top screen between two encoders
+  streaming.py --udp                   # frames over UDP (lossy)
+  streaming.py --bench                 # headless: link + streaming benchmarks
 
 The console pushes JPEG frames (see the protocol description at the top of
 module/source/streamer.c), over TCP by default or over UDP. By default (TCP) it sends only the
@@ -138,6 +139,95 @@ def swap_dpad(buttons, circle):
             if abs(value) > 0.3827 * size:
                 others.append(high if value > 0 else low)
     return others, (x * 0.7071, y * 0.7071) if x and y else (x, y)
+
+
+def local_addresses():
+    """This computer's private IPv4 addresses. Nothing is sent: connecting a UDP socket only picks a route."""
+    found = []
+    for target in ("192.0.2.1", "192.168.0.1", "192.168.1.1", "10.0.0.1", "172.16.0.1"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect((target, 9))
+                found.append(s.getsockname()[0])
+            except OSError:
+                pass
+    try:
+        found += socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        pass
+    usable = lambda ip: ipaddress.ip_address(ip).is_private and not ipaddress.ip_address(ip).is_loopback
+    return [ip for ip in dict.fromkeys(found) if usable(ip) and ip != "0.0.0.0"]
+
+
+def discover(seconds=5.0):
+    """Asks the network for consoles that run Telescope3DS: {address: a viewer is connected}
+
+    First by broadcast. Some routers don't pass that on to Wi-Fi, so later every address that starts
+    like ours (a.b.c.*) is asked, too."""
+    token = os.urandom(2)
+    question = b"T3DS?\x01" + token
+    sources = local_addresses() or [""]
+    socks = []
+    for ip in sources:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind((ip, 0))
+            s.setblocking(False)
+            socks.append((s, ip))
+        except OSError:
+            s.close()
+    found = {}
+
+    def ask(s, targets):
+        for target in targets:
+            try:
+                s.sendto(question, (target, PORT))
+            except OSError:  # no route, nobody there, queue full
+                pass
+    start = time.monotonic()
+    end, next_broadcast, sweeps = start + seconds, start, [start + 1.0, start + 2.5]
+    try:
+        while socks and time.monotonic() < end:
+            now = time.monotonic()
+            if now >= next_broadcast:
+                next_broadcast = now + 0.5
+                for s, ip in socks:
+                    ask(s, ["255.255.255.255"] + ([ip.rsplit(".", 1)[0] + ".255"] if ip else []))
+            if sweeps and now >= sweeps[0] and not found:
+                sweeps.pop(0)
+                for s, ip in socks:
+                    if ip:
+                        ask(s, [f"{ip.rsplit('.', 1)[0]}.{n}" for n in range(1, 255)])
+            for s in select.select([s for s, _ in socks], [], [], 0.05)[0]:
+                try:
+                    data, peer = s.recvfrom(64)
+                except OSError:  # Windows reports unreachable addresses here
+                    continue
+                if len(data) == 8 and data[:5] == b"T3DS!" and data[6:] == token:
+                    if not found:
+                        end = min(end, time.monotonic() + 0.7)  # is there a second one?
+                    found[peer[0]] = data[5] != 0
+    finally:
+        for s, _ in socks:
+            s.close()
+    return found
+
+
+def find_console():
+    """The address of the only console in the network, or ends the program with an explanation."""
+    print("searching for the console...")
+    found = discover()
+    if not found:
+        sys.exit("No console found. Is the server running (Telescope3DS app on the console), and is this computer in\n"
+                 "the same network? Otherwise use the address that the app shows: --ip ADDRESS")
+    free = [ip for ip, in_use in found.items() if not in_use]
+    if not free:
+        sys.exit(f"The console ({', '.join(found)}) is in use: another viewer is connected to it.")
+    if len(free) > 1:
+        sys.exit("Several consoles found, choose one:\n" + "\n".join(f"  --ip {ip}" for ip in sorted(free)))
+    print("console found:", free[0])
+    return free[0]
 
 
 class Link:
@@ -1731,7 +1821,7 @@ def main():
     def advanced(*names, help, **kw):
         """An option that --help lists only together with --expert. It always works."""
         p.add_argument(*names, help=help if expert else argparse.SUPPRESS, **kw)
-    p.add_argument("--ip", required=True, help="address of the console, shown by the Telescope3DS app")
+    p.add_argument("--ip", help="address of the console, shown by the Telescope3DS app (default: search for it)")
     p.add_argument("--expert", action="store_true",
                    help="more settings and keys (automatic quality, smooth motion, core 2, UDP, status texts); with --help: also the advanced options")
     advanced("--udp-port", type=int, default=4958, help="local UDP port for frames")
@@ -1790,6 +1880,8 @@ def main():
     args = p.parse_args()
     if not (1 <= args.top_fps <= 255 and 1 <= args.bottom_fps <= 255):
         p.error("--top-fps and --bottom-fps must be 1 to 255")
+    if not args.ip:
+        args.ip = find_console()
     if args.bench:
         bench(args)
     else:
