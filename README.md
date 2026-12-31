@@ -38,6 +38,8 @@ If the console is not found, add `--ip` and the address that the app shows.
 Game controllers work, too. **H** opens the settings, **Shift+H** shows all buttons. More options:
 `python3 streaming.py --help`.
 
+![The settings of the viewer](docs/settings.png)
+
 If remote control is not available, turn off InputRedirection in Luma's Rosalina menu.
 
 ## Building
