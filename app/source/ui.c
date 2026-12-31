@@ -208,18 +208,17 @@ static void card(const UiState *state, float bottom)
     if(state->ip[0] != 0)
     {
         char address[32];
-        drawText(FONT_BOLD, HEADING, x, 58, WHITE, "Open this in your browser");
+        const char *go = "Go to ";
         snprintf(address, sizeof(address), "http://%s", state->ip);
-        roundRect(x, 67, floorf(textWidth(FONT_TEXT, TEXT, address)) + 16, 21, 5, CARD_DARK);
-        drawText(FONT_TEXT, TEXT, x + 8, 82, BLUE, address);
+        drawText(FONT_BOLD, HEADING, x, 100, WHITE, go);
+        drawText(FONT_BOLD, HEADING, x + textWidth(FONT_BOLD, HEADING, go), 100, BLUE, address);
     }
     else
     {
-        drawText(FONT_BOLD, HEADING, x, 58, WHITE, "Waiting for Wi-Fi...");
-        drawText(FONT_TEXT, TEXT, x, 82, GREY, "Is Wi-Fi turned on?");
+        drawText(FONT_BOLD, HEADING, x, 78, WHITE, "Waiting for Wi-Fi...");
+        drawText(FONT_TEXT, TEXT, x, 100, GREY, "Is Wi-Fi turned on?");
     }
-    float next = paragraph(x, 108, width, GREY, "You can close this app, the server keeps running.");
-    paragraph(x, next + 6, width, YELLOW, "Anyone on the same Wi-Fi can watch and control this console.");
+    paragraph(x, 124, width, GREY, "You can close this app, the server keeps running.");
 }
 
 // ----------------------------------------------------------------------
