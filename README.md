@@ -1,10 +1,9 @@
 # Telescope3DS
 
-Watch, hear and control a **New 3DS / New 2DS** on your computer over Wi-Fi, on an unmodified
-[Luma3DS](https://github.com/LumaTeam/Luma3DS).
+Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
 
-> **There is no password.** While the server is running, anyone on the same network can watch and control the
-> console.
+Picture, sound and remote control for the **New 3DS / New 2DS**, on an unmodified
+[Luma3DS](https://github.com/LumaTeam/Luma3DS).
 
 ## Setup
 
