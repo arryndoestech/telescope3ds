@@ -32,7 +32,7 @@ You can close the app and play. Open it again each time you have switched the co
 Controller input is also supported  
 On touch screens there are on-screen buttons  
 **H** opens the settings  
-**Shift+H** shows button mappings
+**Shift+H** shows button mappings and lets you change them
 
 ![The settings of the viewer](docs/settings.png)
 
