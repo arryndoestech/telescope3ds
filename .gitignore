@@ -1,0 +1,11 @@
+build/
+romfs/
+*.3dsx
+*.smdh
+*.cxi
+*.elf
+*.lst
+*.map
+__pycache__/
+.DS_Store
+*.swp
