@@ -2,8 +2,7 @@
 
 Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
 
-Picture, sound and remote control for the **New 3DS / New 2DS**, on an unmodified
-[Luma3DS](https://github.com/LumaTeam/Luma3DS).
+Picture, sound and remote control for the **New 3DS / New 2DS**.
 
 ## Setup
 
