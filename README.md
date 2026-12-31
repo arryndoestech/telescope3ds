@@ -2,6 +2,8 @@
 
 Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
 
+![Telescope3DS in a web browser](docs/web-viewer.png)
+
 ## Setup
 
 You need a New 3DS or New 2DS with Luma 13.0 or newer, and any device with a web browser in the same network.
@@ -33,8 +35,6 @@ Controller input is also supported
 On touch screens there are on-screen buttons  
 **H** opens the settings  
 **Shift+H** shows button mappings and lets you change them
-
-![The settings of the viewer](docs/settings.png)
 
 If remote control is not available, turn off InputRedirection in Luma's Rosalina menu.
 
