@@ -8,12 +8,12 @@ Picture, sound and remote control for the **New 3DS / New 2DS**.
 
 You need Luma 13.0 or newer and Python installed on your computer.
 
-1. Hold **SELECT** while switching the console on, turn on **"Enable loading external FIRMs and modules"** and
-   press **START**.
-2. Get the files from the [latest release](https://github.com/arryndoestech/telescope3ds/releases/latest).
+1. Get the files from the [latest release](https://github.com/arryndoestech/telescope3ds/releases/latest).
    Install `telescope3ds.cia` with FBI, or copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
-3. Open **Telescope3DS** on the console. This starts the server; you can then close the app and play. Do this
-   again each time you have switched the console off.
+2. Open **Telescope3DS** on the console. The first time, it may offer to turn on Luma's option "Enable loading
+   external FIRMs and modules" and to restart the console: press **X**, then open it again.
+3. The server is running now; you can close the app and play. Open the app again each time you have switched the
+   console off.
 4. On the computer:
 
    ```

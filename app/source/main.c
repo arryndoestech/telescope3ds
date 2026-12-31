@@ -14,6 +14,7 @@
 
 #include <3ds.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <malloc.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,11 +22,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "luma_config.h"
 
 #define MODULE_TID    0x0004013000006A02ULL
 #define MODULE_ROMFS    "romfs:/telescope3ds.cxi"
 #define MODULE_DIR      "sdmc:/luma/sysmodules"
 #define MODULE_SD       MODULE_DIR "/0004013000006A02.cxi"
+#define LUMA_CONFIG     "sdmc:/luma/config.ini"
 #define MODULE_TMP      MODULE_SD ".tmp"
 #define LUMA_MIN        0x0D0000u // 13.0: major << 16 | minor << 8 | build
 #define SOC_SIZE        0x100000
@@ -197,16 +200,65 @@ static bool installModule(void)
 }
 
 // ----------------------------------------------------------------------
+// Luma's option "Enable loading external FIRMs and modules"
+
+// The option also makes Luma use system files that may lie on the card since
+// years: an old one can keep the console from starting. Returns the first one.
+static bool findForeignFiles(char *path, size_t size)
+{
+    static const char *const firms[] = { "native.firm", "twl.firm", "agb.firm", "safe.firm", "sysupdater.firm" };
+    for(size_t i = 0; i < sizeof(firms) / sizeof(firms[0]); i++)
+    {
+        snprintf(path, size, "sdmc:/luma/%s", firms[i]);
+        if(access(path, F_OK) == 0)
+            return true;
+    }
+    bool found = false;
+    DIR *dir = opendir(MODULE_DIR);
+    for(struct dirent *e; dir != NULL && !found && (e = readdir(dir)) != NULL;)
+    {
+        size_t n = strlen(e->d_name);
+        found = n > 4 && strcasecmp(e->d_name + n - 4, ".cxi") == 0 && strcasecmp(e->d_name, "0004013000006A02.cxi") != 0;
+        if(found)
+            snprintf(path, size, MODULE_DIR "/%.60s", e->d_name);
+    }
+    if(dir != NULL)
+        closedir(dir);
+    return found;
+}
+
+// Changes one character in place: the file is never missing or half written
+static bool turnOnModuleOption(void)
+{
+    size_t size;
+    u8 *text = readFile(LUMA_CONFIG, &size);
+    long pos = text != NULL ? findModuleOption((const char *)text, size) : -1;
+    bool ok = pos >= 0;
+    if(ok && text[pos] != '1') // else it was turned on already, only the restart is missing
+    {
+        text[pos] = '1';
+        FILE *f = fopen(LUMA_CONFIG, "r+b");
+        ok = f != NULL && fseek(f, pos, SEEK_SET) == 0 && fputc('1', f) == '1';
+        if(f != NULL)
+            ok = fclose(f) == 0 && ok;
+        ok = ok && sameFile(LUMA_CONFIG, text, size);
+    }
+    free(text);
+    return ok;
+}
+
+// ----------------------------------------------------------------------
 // Screens
 
 static PrintConsole top, bottom;
-static char message[256];
+static char message[512];
+static bool offerOption; // only Luma's option is missing, and the app can turn it on
 
 static void say(const char *color, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 static void say(const char *color, const char *fmt, ...)
 {
-    char text[200];
+    char text[480];
     va_list args;
     va_start(args, fmt);
     vsnprintf(text, sizeof(text), fmt, args);
@@ -247,7 +299,9 @@ static void draw(bool ready, bool running, bool busy, u32 ip)
             printf(" A      %s the server\n", running ? "Stop" : "Start");
         else
             printf(" A      Try again\n");
-        printf(" START  Close this app\n");
+        if(offerOption && !running)
+            printf(" X      Turn on the option and restart\n        the console\n");
+        printf(" B      Close this app\n");
     }
     gfxFlushBuffers();
     gfxSwapBuffers();
@@ -258,6 +312,8 @@ static void draw(bool ready, bool running, bool busy, u32 ip)
 
 static bool checkConsole(void)
 {
+    char path[128];
+    offerOption = false;
     bool isNew = false;
     APT_CheckNew3DS(&isNew);
     u32 version = lumaVersion();
@@ -269,11 +325,38 @@ static bool checkConsole(void)
         say(RED, "Luma3DS is too old: please update it to\n version 13.0 or newer.");
     else if(!lumaFromSd())
         say(RED, "Luma3DS was started from the console's memory\n and does not use modules on the SD card.\n Copy boot.firm of Luma3DS to the SD card and\n restart.");
+    else if(!lumaLoadsModules() && findForeignFiles(path, sizeof(path)))
+        say(RED, "Luma's option \"Enable loading external FIRMs\n and modules\" is off. It would also load this\n file, which may be outdated:\n\n %s\n\n"
+                 " If you don't need it, delete or rename it and\n press A.", path + strlen("sdmc:"));
     else if(!lumaLoadsModules())
-        say(RED, "Switch on the console while holding SELECT,\n turn on \"Enable loading external FIRMs and\n modules\", press START and come back.");
+    {
+        offerOption = true;
+        say(YELLOW, "Luma's option \"Enable loading external FIRMs\n and modules\" is off, but needed.\n\n"
+                    " Press X to turn it on and restart the console.\n Then open this app again.\n\n"
+                    " Or do it yourself: hold SELECT while switching\n the console on.");
+    }
     else
         return true;
     return false;
+}
+
+static void turnOnAndRestart(void)
+{
+    char path[128];
+    if(findForeignFiles(path, sizeof(path)) || !turnOnModuleOption())
+    {
+        offerOption = false;
+        say(RED, "The option could not be changed. Please do it\n yourself: hold SELECT while switching the\n console on, turn on \"Enable loading external\n FIRMs and modules\" and press START.");
+        return;
+    }
+    say(GREEN, "The option is on. Restarting...");
+    draw(false, false, true, 0);
+    svcSleepThread(1500 * 1000 * 1000LL);
+    Result res = APT_HardwareResetAsync();
+    if(R_SUCCEEDED(res))
+        svcSleepThread(10 * 1000 * 1000 * 1000LL); // the restart comes meanwhile
+    offerOption = false;
+    say(YELLOW, "The option is on. Please switch the console off\n and on again, then open this app.");
 }
 
 static bool stopServer(void)
@@ -349,7 +432,7 @@ int main(void)
     {
         hidScanInput();
         u32 keys = hidKeysDown();
-        if(keys & KEY_START)
+        if(keys & (KEY_B | KEY_START))
             break;
         if((keys & KEY_A) && R_SUCCEEDED(romfsRes))
         {
@@ -357,6 +440,11 @@ int main(void)
                 stopServer();
             else if((ready = checkConsole()))
                 startServer();
+            redraw = true;
+        }
+        if((keys & KEY_X) && offerOption && !isRunning())
+        {
+            turnOnAndRestart();
             redraw = true;
         }
         if(frame++ % 60 == 0 || redraw)
