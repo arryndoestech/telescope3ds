@@ -301,8 +301,10 @@ static void miniSocStepLogger(u32 step)
 // ----------------------------------------------------------------------
 // Buffers: each encoder has one or two capture buffers (two: the next screen
 // is copied while the current one is encoded) and two encoded-frame slots.
-// They are allocated in the SYSTEM region (same mechanism as Rosalina's
-// draw.c) only while streaming (or during a throughput test).
+// They are allocated only while streaming (or during a throughput test), in the
+// BASE region (system modules, about 10 MB free on a New 3DS), and only if that is
+// nearly full in the SYSTEM region: the Internet Browser takes nearly all of
+// SYSTEM and stops with an error if there is not enough.
 
 #define CAPTURE_BUF_SIZE    0x60000 // >= 400 columns * 960 bytes (RGBA8)
 #define SLOT_BUF_SIZE       0x30000
@@ -312,6 +314,7 @@ static void miniSocStepLogger(u32 step)
 #define NUM_ENCODERS        2
 #define BUFFERS_ADDR        0x0A000000 // free: miniSoc uses 0x08000000 (+0x100000)
 #define BUFFERS_STRIDE      0x200000   // address space reserved per encoder
+#define BASE_RESERVE        0x200000   // left free in BASE for modules that start later
 
 typedef struct FrameSlot {
     u8 *data;
@@ -338,6 +341,7 @@ typedef struct FrameSlot {
 typedef struct Encoder {
     u8 *buf;                // allocation (NULL: none)
     u32 bufSize;
+    bool bufInBase;         // BASE region, else SYSTEM
     u8 *capture[2];
     u32 numCapture;         // 1 or 2
     FrameSlot slots[NUM_SLOTS];
@@ -363,7 +367,15 @@ static u8 CTR_ALIGN(8) encoderStacks[NUM_ENCODERS][0x4000];
 
 static bool captureDirty[NUM_ENCODERS][2]; // see captureDirtyFlag
 
-// Tries two capture buffers (if wanted), then one
+static s64 regionFree(u32 region) // 1 APPLICATION, 2 SYSTEM, 3 BASE
+{
+    s64 used = 0;
+    if(R_FAILED(svcGetSystemInfo(&used, 0, (s32)region)))
+        return 0;
+    return (s64)OS_KernelConfig->memregion_sz[region - 1] - used;
+}
+
+// In each region: two capture buffers (if wanted), then one
 static Result allocEncoderBuffers(u32 i, bool wantTwoCaptures)
 {
     Encoder *e = &encoders[i];
@@ -371,17 +383,23 @@ static Result allocEncoderBuffers(u32 i, bool wantTwoCaptures)
         return 0;
 
     Result res = -1;
-    for(u32 n = wantTwoCaptures ? 2 : 1; n >= 1; n--)
+    for(u32 attempt = 0; attempt < 4; attempt++)
     {
+        bool base = attempt < 2;
+        u32 n = attempt & 1 ? 1 : 2;
         u32 size = n * CAPTURE_BUF_SIZE + NUM_SLOTS * SLOT_BUF_SIZE;
+        if((n == 2 && !wantTwoCaptures) || (base && regionFree(3) < (s64)size + BASE_RESERVE))
+            continue;
         u32 addr = 0;
         res = svcControlMemoryEx(&addr, BUFFERS_ADDR + i * BUFFERS_STRIDE, 0, size,
-                                 MEMOP_ALLOC | MEMOP_REGION_SYSTEM, MEMPERM_READ | MEMPERM_WRITE, true);
+                                 MEMOP_ALLOC | (base ? MEMOP_REGION_BASE : MEMOP_REGION_SYSTEM),
+                                 MEMPERM_READ | MEMPERM_WRITE, true);
         if(R_SUCCEEDED(res))
         {
             e->buf = (u8 *)addr;
             captureDirty[i][0] = captureDirty[i][1] = true; // cleared by the kernel
             e->bufSize = size;
+            e->bufInBase = base;
             e->numCapture = n;
             for(u32 j = 0; j < n; j++)
                 e->capture[j] = e->buf + j * CAPTURE_BUF_SIZE;
@@ -2467,12 +2485,9 @@ static int appendProfile(char *text, int n, int cap)
     if(n >= cap)
         return n;
     // Memory (KB) that the Internet Browser and other applets need, too
-    s64 usedSystem = 0, usedBase = 0;
-    svcGetSystemInfo(&usedSystem, 0, 2);
-    svcGetSystemInfo(&usedBase, 0, 3);
-    n += snprintf(text + n, (size_t)(cap - n), " systemFreeKB=%ld baseFreeKB=%ld",
-                  (long)(((s64)OS_KernelConfig->memregion_sz[1] - usedSystem) / 1024),
-                  (long)(((s64)OS_KernelConfig->memregion_sz[2] - usedBase) / 1024));
+    n += snprintf(text + n, (size_t)(cap - n), " systemFreeKB=%ld baseFreeKB=%ld buffersInBase=%d,%d",
+                  (long)(regionFree(2) / 1024), (long)(regionFree(3) / 1024),
+                  encoders[0].buf ? encoders[0].bufInBase : -1, encoders[1].buf ? encoders[1].bufInBase : -1);
     if(n >= cap)
         return n;
     n += snprintf(text + n, (size_t)(cap - n), " legacy=%d clockOverheadNsX1000=%lu", (int)legacyPipeline,
