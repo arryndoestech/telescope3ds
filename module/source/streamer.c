@@ -1548,8 +1548,11 @@ static void stopTeam(void)
 // data, but twice the time. So: H.264 once the link only leaves a poor quality for JPEG+, and back when
 // JPEG+ would be good again. That is known from the sizes of both right after a change; the pause
 // before going back gets longer each time it turns out to be too early.
-#define AUTO_POOR   45
-#define AUTO_GOOD   58
+// In the same scene on the same link JPEG+ had quality 65 where H.264 had 75, at the same 52 images/s. On a
+// good link JPEG+ has 80 at 59 images/s. Above 75, H.264 takes too long.
+#define AUTO_POOR   67
+#define AUTO_GOOD   74
+#define AUTO_H264_MAX 75
 static struct {
     bool h264;
     u64 since;          // last change
@@ -1582,7 +1585,7 @@ static bool autoFormat(u64 now)
     u64 wait;
     if(!autoTop.h264)
     {
-        u32 poor = maxQ * 3 / 4 < AUTO_POOR ? maxQ * 3 / 4 : AUTO_POOR;
+        u32 poor = maxQ * 7 / 8 < AUTO_POOR ? maxQ * 7 / 8 : AUTO_POOR;
         reason = age > 3 * second && autoTop.quality < poor * 256;
         wait = 2 * second;
     }
@@ -1600,7 +1603,8 @@ static bool autoFormat(u64 now)
         u32 percent = jpeg / (budget.topAllowed / 100 + 1);
         autoTop.need = smooth(autoTop.need, percent > 1000 ? 1000 : percent);
         // Or the link has become faster without notice (it is only measured when it is used fully): try
-        bool idle = age > 30 * second && autoTop.quality >= (maxQ - 1) * 256;
+        u32 best = maxQ < AUTO_H264_MAX ? maxQ : AUTO_H264_MAX;
+        bool idle = age > 30 * second && autoTop.quality >= (best - 1) * 256;
         reason = age > autoTop.pause * second && (idle || autoTop.need < 90 * 256);
         wait = 4 * second;
     }
@@ -1752,6 +1756,8 @@ static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64
     u32 kind = sendKey ? BUDGET_FULL : h264 ? BUDGET_H264 : BUDGET_CODEC;
     bool budgeted = autoQuality == 2 && !refine;
     int q = refine ? maxQuality[s] : budgeted ? budgetQuality(u, false, c->image, kind, numMcus) : streamQuality[s];
+    if(budgeted && h264 && s == 1 && team.topWork[1] != NULL && q > AUTO_H264_MAX)
+        q = AUTO_H264_MAX;
 
     team.fb = c->dst;
     team.fbFromCpu = *captureDirtyFlag(c->dst);

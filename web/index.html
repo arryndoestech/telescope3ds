@@ -94,7 +94,7 @@ const touchDevice = matchMedia("(pointer: coarse)").matches;
 
 // ---------------------------------------------------------------- Settings
 
-const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 75, topCodec: 2, bottomFps: 30, bottomQuality: 75, bottomCodec: 2,
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 3, bottomFps: 30, bottomQuality: 75, bottomCodec: 2,
   screens: 3, layout: "auto", scale: 99, sizes: 1, sharp: false, smooth: true, auto: true, core2: true, status: false, pad: touchDevice };
 // http://.../expert shows these, too (and the format JPEG). Otherwise they are at their defaults, whatever is saved
 const EXPERT = /^\/expert\/?$/.test(location.pathname), EXPERT_ONLY = ["auto", "smooth", "core2", "status"];
