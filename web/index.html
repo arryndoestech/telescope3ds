@@ -94,8 +94,11 @@ const touchDevice = matchMedia("(pointer: coarse)").matches;
 
 // ---------------------------------------------------------------- Settings
 
-const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 3, bottomFps: 30, bottomQuality: 85, bottomCodec: 2,
-  screens: 3, layout: "auto", sizes: 1, sharp: false, smooth: true, auto: true, status: false, pad: touchDevice };
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 2, bottomFps: 30, bottomQuality: 85, bottomCodec: 1,
+  screens: 3, layout: "auto", scale: 99, sizes: 1, sharp: false, smooth: true, auto: true, core2: true, status: false, pad: touchDevice };
+// http://.../expert shows these, too (and the format JPEG). Otherwise they are at their defaults, whatever is saved
+const EXPERT = /^\/expert\/?$/.test(location.pathname), EXPERT_ONLY = ["auto", "smooth", "core2", "status"];
+const kept = {}; // what the normal page does not use, but must not forget
 // Which key (by its place on the keyboard) and which button of a controller is what on the console
 const KEYS = { A: "KeyL", B: "KeyK", X: "KeyI", Y: "KeyJ", L: "KeyQ", R: "KeyE", ZL: "Digit1", ZR: "Digit3", START: "Enter", SELECT: "Backspace", HOME: "Home",
   UP: "ArrowUp", DOWN: "ArrowDown", LEFT: "ArrowLeft", RIGHT: "ArrowRight", CUP: "KeyW", CDOWN: "KeyS", CLEFT: "KeyA", CRIGHT: "KeyD",
@@ -114,17 +117,22 @@ try {
   set.keys = known(saved.keys, KEYS, "string");
   for (const id of Object.keys(saved.pads || {})) set.pads[id] = known(saved.pads[id], PAD_BUTTONS, "number");
 } catch { /* damaged or not allowed: defaults */ }
-const save = () => { try { localStorage.telescope = JSON.stringify(set); } catch { /* not allowed */ } };
+if (!EXPERT) for (const k of EXPERT_ONLY) if (set[k] !== DEFAULTS[k]) { kept[k] = set[k]; set[k] = DEFAULTS[k]; }
+const save = () => { try { localStorage.telescope = JSON.stringify({ ...set, ...kept }); } catch { /* not allowed */ } };
 
 const FPS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
 const fpsChoices = FPS.map(f => [f, f < 60 ? f + " fps" : "no limit"]);
 // As in the protocol (0x38)
 const CODECS = [[0, "JPEG"], [1, "JPEG+"], [2, "H.264"]];
 const BUILD = "@BUILD@".replace(/^@.*/, "not from a console"); // filled in by module/Makefile
-const TOP_CODECS = [[3, "automatic"], ...CODECS]; // JPEG+, on slow Wi-Fi H.264: the console decides
-const CODEC_HINT = "automatic: JPEG+, on slow Wi-Fi H.264";
+// JPEG only for experts: JPEG+ is smaller and less work. Automatic: the console decides
+const BOTTOM_CODECS = CODECS.slice(EXPERT ? 0 : 1), TOP_CODECS = [[3, "automatic"], ...BOTTOM_CODECS];
+for (const [key, list] of [["topCodec", TOP_CODECS], ["bottomCodec", BOTTOM_CODECS]])
+  if (!list.some(c => c[0] === set[key])) { kept[key] = set[key]; set[key] = DEFAULTS[key]; }
 // The size of the bottom screen, compared to the top screen
 const SIZES = [[1, "same"], [0.75, "bottom 3/4"], [0.5, "bottom 1/2"], [0.33, "bottom 1/3"], [3, "top 1/3"], [2, "top 1/2"], [1.33, "top 3/4"]];
+// How much the images are enlarged: one pixel of the console as so many pixels of this display, at most
+const SCALES = [[0, "fill the window"], [99, "whole steps"], [1, "1x (original)"], [2, "2x"], [3, "3x"], [4, "4x"]];
 const ROWS = [
   ["Control"],
   ["control", "Remote control", "keyboard, mouse and controllers go to the console", "Tab"],
@@ -136,18 +144,21 @@ const ROWS = [
   ["Picture"],
   ["screens", "Screens", "", "X", [[3, "both"], [1, "top"], [2, "bottom"]]],
   ["layout", "Layout", "of both screens", "N", [["auto", "automatic"], ["side", "side by side"], ["stacked", "stacked"]]],
+  ["scale", "Enlarge", "whole steps: the largest of 1x, 2x, 3x... that fits", "Z", SCALES],
   ["sizes", "Screen sizes", "the rest of the window goes to the other screen", "B", SIZES],
   ["topFps", "Top: frame rate", "lower: sharper on slow Wi-Fi", "R", fpsChoices],
   ["topQuality", "Top: max. quality", "", "T", [5, 100]],
-  ["topCodec", "Top: format", CODEC_HINT, "", TOP_CODECS],
+  ["topCodec", "Top: format", "automatic: JPEG+, on slow Wi-Fi H.264", "", TOP_CODECS],
   ["bottomFps", "Bottom: frame rate", "lower: more room for the top screen", "F", fpsChoices],
   ["bottomQuality", "Bottom: max. quality", "", "G", [5, 100]],
-  ["bottomCodec", "Bottom: format", "H.264 is best for moving maps", "", CODECS],
+  ["bottomCodec", "Bottom: format", "JPEG+: more frames on top; H.264: less data", "", BOTTOM_CODECS],
+  ["sharp", "Sharp pixels", "no smoothing when enlarged, best with whole steps"],
+  ["Expert"],
   ["auto", "Automatic quality", "lowers the quality on slow Wi-Fi", "Y"],
   ["smooth", "Smooth motion", "even motion, about 10 ms more delay", "P"],
-  ["sharp", "Sharp pixels", "no smoothing when enlarged"],
+  ["core2", "Core 2", "encode there too while the game does not use it", "C"],
   ["status", "Status texts", "frame rates and data rate", "O"],
-];
+].filter(r => EXPERT || r[0] !== "Expert" && !EXPERT_ONLY.includes(r[0]));
 const controls = {}; // setting -> function that shows its value
 {
   const box = $("settings").lastElementChild;
@@ -189,6 +200,7 @@ const controls = {}; // setting -> function that shows its value
 
 function change(key, value) {
   set[key] = value;
+  delete kept[key];
   save();
   const q = n => Math.max(1, Math.min(100, n));
   switch (key) {
@@ -200,6 +212,7 @@ function change(key, value) {
     case "bottomQuality": send(0x29, 0, q(value)); break;
     case "topCodec": case "bottomCodec": send(0x38, set.topCodec, set.bottomCodec, 1); break;
     case "auto": send(0x2B, value ? 2 : 0, 30); break;
+    case "core2": send(0x2F, value ? 1 : 0); break;
     case "screens": send(0x23, value); break;
     case "smooth": playout = new Playout(); break;
   }
@@ -222,7 +235,7 @@ function openPanel(id) { // null: none
   capture = null;
   for (const p of ["settings", "mapping"]) $(p).hidden = p !== id;
   document.activeElement?.blur();
-  releaseAll();
+  if (id === "mapping") releaseAll(); // its buttons are not for the console; the settings leave the game alone
   showMapping();
 }
 const panelOpen = () => !$("settings").hidden || !$("mapping").hidden;
@@ -261,8 +274,13 @@ function layout() {
   const side = [400 * a + 320 * b, 240 * Math.max(a, b)], below = [Math.max(400 * a, 320 * b), 240 * (a + b)];
   const stacked = both && (set.layout === "stacked" || set.layout === "auto" && fit(below) > fit(side)); // whichever is larger
   const size = !both ? [set.screens === 1 ? 400 : 320, 240] : stacked ? below : side;
-  const s = fit(size), x = x0 + (w - size[0] * s) / 2, y = y0 + (h - size[1] * s) / 2;
-  const place = (c, px, py, cw, scale) => { c.style.cssText = `left:${x + px * s}px;top:${y + py * s}px;width:${cw * scale * s}px;height:${240 * scale * s}px`; };
+  let s = fit(size);
+  const pixels = devicePixelRatio || 1; // of the display, per CSS pixel
+  const steps = set.scale ? Math.min(set.scale, Math.floor(s * pixels + 0.001)) : 0;
+  if (steps) s = steps / pixels; // 0: fill the window, also if it is too small for 1x
+  const whole = v => steps ? Math.round(v * pixels) / pixels : v; // begin at a pixel of the display
+  const x = whole(x0 + (w - size[0] * s) / 2), y = whole(y0 + (h - size[1] * s) / 2);
+  const place = (c, px, py, cw, scale) => { c.style.cssText = `left:${whole(x + px * s)}px;top:${whole(y + py * s)}px;width:${cw * scale * s}px;height:${240 * scale * s}px`; };
   view.top.hidden = !(set.screens & 1);
   view.bottom.hidden = !(set.screens & 2);
   place(view.top, stacked ? (size[0] - 400 * a) / 2 : 0, both && !stacked ? (size[1] - 240 * a) / 2 : 0, 400, a);
@@ -1117,7 +1135,7 @@ function started() {
   send(0x2C, 15);
   send(0x34, 1, set.topFps < 60 ? set.topFps : 0);
   send(0x34, 0, set.bottomFps < 60 ? set.bottomFps : 0);
-  send(0x2F, 1);
+  send(0x2F, set.core2 ? 1 : 0);
   send(0x37);
   if (set.sound) send(0x36, 1);
   message(null);
@@ -1276,7 +1294,7 @@ addEventListener("keydown", e => {
 
 function readInput() {
   const pads = readPads();
-  if (!set.control || !connected || panelOpen()) { if (!same(lastInput, neutralInput)) sendInput(neutralInput); return; }
+  if (!set.control || !connected || !$("mapping").hidden) { if (!same(lastInput, neutralInput)) sendInput(neutralInput); return; }
   const k = code => held.has(code) ? 1 : 0, shift = k("ShiftLeft") || k("ShiftRight");
   let buttons = [...pads.buttons, ...touched.values(), ...dpadHeld], circle = pads.circle, cstick = pads.cstick;
   const keys = set.keys, cross = c => axis(k(keys[c + "RIGHT"]) - k(keys[c + "LEFT"]), k(keys[c + "UP"]) - k(keys[c + "DOWN"]));
@@ -1310,9 +1328,14 @@ const HOTKEYS = {
   t: d => change("topQuality", Math.max(5, Math.min(100, set.topQuality + 5 * d))),
   g: d => change("bottomQuality", Math.max(5, Math.min(100, set.bottomQuality + 5 * d))),
   x: d => change("screens", next([3, 1, 2], set.screens, d)), n: d => change("layout", next(["auto", "side", "stacked"], set.layout, d)),
+  z: d => change("scale", next(SCALES.map(v => v[0]), set.scale, d)),
   b: d => change("sizes", next(SIZES.map(v => v[0]), set.sizes, d)),
-  y: () => change("auto", !set.auto), p: () => change("smooth", !set.smooth), o: () => change("status", !set.status),
+  ...EXPERT && { y: () => change("auto", !set.auto), p: () => change("smooth", !set.smooth), c: () => change("core2", !set.core2), o: () => change("status", !set.status) },
 };
+let tabbed = false; // the focus was moved with Tab: somebody uses the settings with the keyboard
+addEventListener("pointerdown", () => { tabbed = false; }, true);
+// After a click the keys belong to the game again, not to the slider or list that was clicked
+addEventListener("change", e => { if (!tabbed && e.target.closest?.(".panel")) e.target.blur(); });
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey) return; // a shortcut of the browser
   const key = e.key.toLowerCase();
@@ -1324,8 +1347,12 @@ addEventListener("keydown", e => {
     return;
   }
   if (panelOpen()) {
-    if (key === "tab" || e.target.matches?.("select, input[type=range]")) return; // moves through the settings
-  } else {
+    if (key === "tab") { tabbed = true; return; } // moves through the settings
+    const field = e.target.closest?.(".panel") && e.target;
+    if (field && tabbed && (field.matches("select, input[type=range]") || key === " " || key === "enter")) return;
+    if (field && !tabbed) field.blur();
+  }
+  if ($("mapping").hidden) {
     if (e.code.startsWith("Shift")) held.add(e.code);
     if (set.control && isConsoleKey(e.code)) { held.add(e.code); e.preventDefault(); return; }
   }

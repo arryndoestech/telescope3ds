@@ -188,11 +188,14 @@ static bool request(int fd, u32 hostId, bool inUse)
         answer(fd, "403 Forbidden");
         return false;
     }
-    if(strncmp(text, "GET / ", 6) == 0 || strncmp(text, "HEAD / ", 7) == 0)
-    {
-        sendPage(fd, text[0] == 'G');
-        return false;
-    }
+    // The page itself looks whether it is /expert, and then shows more settings
+    static const char *const pages[] = { "GET / ", "HEAD / ", "GET /expert ", "HEAD /expert ", "GET /expert/ ", "HEAD /expert/ " };
+    for(u32 i = 0; i < sizeof(pages) / sizeof(pages[0]); i++)
+        if(strncmp(text, pages[i], strlen(pages[i])) == 0)
+        {
+            sendPage(fd, text[0] == 'G');
+            return false;
+        }
     if(strncmp(text, "GET /stream ", 12) != 0)
     {
         answer(fd, "404 Not Found");

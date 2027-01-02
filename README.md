@@ -36,6 +36,9 @@ On touch screens there are on-screen buttons
 **H** opens the settings  
 **Shift+H** shows button mappings and lets you change them
 
+For more settings (automatic quality, smooth motion, status texts and so on) add `/expert` to the address, like
+`http://192.168.178.20/expert`. In `streaming.py` the option `--expert` does the same.
+
 If remote control is not available, turn off InputRedirection in Luma's Rosalina menu.
 
 ## Image format
@@ -44,10 +47,9 @@ The settings have a format for each screen:
 
 | Format | |
 |---|---|
-| automatic | only for the top screen, the default: JPEG+, or H.264 while the Wi-Fi is too slow for it |
-| JPEG | the oldest format, works everywhere |
-| JPEG+ | smaller images and less work for the console |
-| H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default for the bottom screen |
+| H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default for the top screen |
+| JPEG+ | larger, but less work for the console; the default for the bottom screen |
+| automatic | only for the top screen: JPEG+, or H.264 while the Wi-Fi is too slow for it |
 
 ## Desktop viewer
 

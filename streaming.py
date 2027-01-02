@@ -52,9 +52,10 @@ Sound (default; --no-audio or key M turns it off): the mix of the console's soun
 compressed to about 35 KB/s. Old sound hardware that a few
 programs use directly (CSND) is not in it.
 
-Image format, for each screen (--top-codec, --bottom-codec or the settings): jpeg, jpeg+ (smaller, and faster
-for the console) or h264 (by far the smallest for 3D games and moving maps, but more work for the console).
-For the top screen also auto: jpeg+, or h264 while the Wi-Fi is too slow for it.
+Image format, for each screen (--top-codec, --bottom-codec or the settings): h264 (by far the smallest for 3D games
+and moving maps, but more work for the console; the default for the top screen) or jpeg+ (the default for the bottom
+screen). For the top screen also auto: jpeg+, or h264 while the Wi-Fi is too slow for it. The older jpeg is larger
+and more work than jpeg+; the settings only offer it with --expert.
 
 Needs pygame (pygame-ce is recommended), and for h264 also PyAV: pip install av
 """
@@ -1685,7 +1686,8 @@ def viewer(args):
         def limit(what, scr):
             fps = max_fps[scr]
             return steps(what, f"{fps} fps" if fps < 60 else "no limit", fps > FPS_STEPS[0], fps < 60)
-        formats = [(0, "JPEG"), (1, "JPEG+")] + ([(2, "H.264")] if have_h264 else [])
+        old = [(0, "JPEG")] if args.expert or 0 in codecs.values() else []
+        formats = old + [(1, "JPEG+")] + ([(2, "H.264")] if have_h264 else [])
         top_formats = ([(3, "automatic")] if have_h264 else []) + formats
         format_hint = "H.264: smallest" if have_h264 else "H.264 needs: pip install av"
         q = "max. quality" if auto_q else "quality"
@@ -1989,9 +1991,9 @@ def main():
     p.add_argument("--side-by-side", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old command lines
     p.add_argument("--separate-windows", action="store_true", help="both screens: one window each")
     p.add_argument("--bottom-quality", type=int, default=0, help="JPEG quality of the bottom screen (default: -q)")
-    p.add_argument("--top-codec", choices=CODECS, default="auto",
-                   help="image format of the top screen (default auto: jpeg+, on slow Wi-Fi h264); h264 needs PyAV (pip install av)")
-    p.add_argument("--bottom-codec", choices=CODECS[:3], default="h264", help="image format of the bottom screen (default h264, without PyAV jpeg+)")
+    p.add_argument("--top-codec", choices=CODECS, default="h264",
+                   help="image format of the top screen (default h264, without PyAV (pip install av) jpeg+); auto: jpeg+, on slow Wi-Fi h264")
+    p.add_argument("--bottom-codec", choices=CODECS[:3], default="jpeg+", help="image format of the bottom screen (default jpeg+)")
     advanced("--chroma-quality", type=int, default=0,
              help="JPEG quality of the color channels, at most (default: as -q); e.g. 65: ~8%% smaller "
                         "frames, slightly less color detail")

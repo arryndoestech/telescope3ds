@@ -22,7 +22,8 @@
         OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     Changes for Telescope3DS: everything else removed; h264e_vlc_encode takes a mask of the
-    coefficients that are not 0; names of word accesses (they alias bytes).
+    coefficients that are not 0; names of word accesses (they alias bytes); the sums of
+    h264e_quant_luma_dc have 32 bits.
 */
 #pragma once
 #include <assert.h>
@@ -910,13 +911,13 @@ static int h264e_intra_choose_4x4(const pix_t *blockin, pix_t *blockpred, int av
     return best_m + (best_sad << 4);
 }
 
-static void hadamar4_2d(int16_t *x)
+static void hadamar4_2d(int *x)
 {
     int s = 1;
     int sback = 1;
-    int16_t tmp[16];
-    int16_t *out = tmp;
-    int16_t *p = x;
+    int tmp[16];
+    int *out = tmp;
+    int *p = x;
     do
     {
         int cloop = 4;
@@ -932,10 +933,10 @@ static void hadamar4_2d(int16_t *x)
             SUM_DIF(a, b);
             SUM_DIF(c, d);
 
-            *out = (int16_t)a; out += s;
-            *out = (int16_t)c; out += s;
-            *out = (int16_t)d; out += s;
-            *out = (int16_t)b; out += sback;
+            *out = a; out += s;
+            *out = c; out += s;
+            *out = d; out += s;
+            *out = b; out += sback;
         } while (--cloop);
         s = 5 - s;
         sback = -11;
@@ -975,9 +976,17 @@ static void hadamar2_2d(int16_t *x)
 static void h264e_quant_luma_dc(quant_t *q, int16_t *deq, const uint16_t *qdat)
 {
     int16_t *tmp = ((int16_t*)q) - 16;
-    hadamar4_2d(tmp);
-    quant_dc(tmp, deq, qdat[0], 16, 0x20000);//0x15555);
-    hadamar4_2d(tmp);
+    // 32 bits: from black to white the sum is 16 * 16 * 255, which wrapped around in 16 bits (the block stayed black)
+    int sum[16];
+    for (int i = 0; i < 16; i++) sum[i] = tmp[i];
+    hadamar4_2d(sum);
+    for (int i = 0; i < 16; i++)
+    {
+        int v = sum[i];
+        deq[i] = (int16_t)(sum[i] = (v * (int16_t)qdat[0] + 0x20000) >> 18);
+    }
+    hadamar4_2d(sum);
+    for (int i = 0; i < 16; i++) tmp[i] = (int16_t)sum[i];
     assert(!(qdat[1] & 3));
     // dirty trick here: shift w/o rounding, since it have no effect  for qp >= 10 (or, to be precise, for qp => 9)
     dequant_dc(q, tmp, qdat[1] >> 2, 16);
