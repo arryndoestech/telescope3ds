@@ -596,6 +596,19 @@ static void invalidateCapture(u8 *dst, u32 size)
     __atomic_add_fetch(&invalidateCount, 1, __ATOMIC_RELAXED);
 }
 
+// For a core that only reads the capture after another one invalidated it in the L2 cache, too: its own L1 cache has
+// 512 lines, the capture 6000, which took 0.6 ms one by one
+static void kernelFlushL1(void)
+{
+    __asm__ volatile("mcr p15, 0, %0, c7, c14, 0\n" // clean and invalidate the entire data cache (11 MPCore, 3.4.14)
+                     "mcr p15, 0, %0, c7, c10, 4" :: "r"(0) : "memory");
+}
+
+static void flushOwnCache(void)
+{
+    svcCustomBackdoor(kernelFlushL1);
+}
+
 #define L2C_REG(off) (*(vu32 *)PA_PTR(0x17E10000 + (off))) // ARM L2C-310, New 3DS only. Read only: the
 // system already has 2 MB, data + instruction prefetch and double linefill on; other prefetch
 // distances (0, 2, 3, 4, 7) encode no faster, no data prefetch ~3% slower
@@ -698,7 +711,11 @@ static bool captureStart(bool top, u32 col0, u32 cols, u8 *dst, Capture *c)
         *captureDirtyFlag(dst) = false;
         Result res = svcStartInterProcessDma(&c->dma, hSelf, (u32)dst, srcProcess, srcAddr, size, &config);
         if(R_SUCCEEDED(res) && c->dma != 0)
+        {
             c->needCpuCopy = false;
+            // While the DMA runs: nobody reads the buffer before it is done, and there is only waiting to do
+            invalidateCapture(dst, size);
+        }
         else
         {
             c->dma = 0;
@@ -729,7 +746,6 @@ static void captureFinish(Capture *c)
         }
         svcCloseHandle(c->dma);
         c->dma = 0;
-        invalidateCapture(c->dst, c->size);
         if(!done)
         {
             dmaTimeouts++;
@@ -1427,7 +1443,7 @@ static struct {
     void *arg;
     u32 run, ticket, left;
     const u8 *fb;                   // the image, and its number
-    u32 fbSize, image;
+    u32 image;
     bool fbFromCpu;                 // copied by the CPU: the caches agree, and may hold the only copy
     u64 frameWait, waitTicks;       // for helpers that were not done yet: last frame, all
     u32 frames, slow;
@@ -1458,7 +1474,7 @@ static void helperMain(void *arg)
             {
                 image = team.image;
                 if(!team.fbFromCpu)
-                    invalidateCapture((u8 *)team.fb, team.fbSize);
+                    flushOwnCache();
             }
             team.job(team.arg, (u32)i);
             if(__atomic_sub_fetch(&team.left, 1, __ATOMIC_ACQ_REL) == 0)
@@ -1738,7 +1754,6 @@ static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64
     int q = refine ? maxQuality[s] : budgeted ? budgetQuality(u, false, c->image, kind, numMcus) : streamQuality[s];
 
     team.fb = c->dst;
-    team.fbSize = c->size;
     team.fbFromCpu = *captureDirtyFlag(c->dst);
     team.frameWait = 0;
     __atomic_add_fetch(&team.image, 1, __ATOMIC_RELEASE);
@@ -1890,7 +1905,7 @@ static void encoderMain(void *arg)
                 c.dst = topPair.buf + col0 * c.ci.stride;
                 c.ci.columns = cols;
                 if(topPair.capturer != me) // our core may still cache lines of the image before
-                    invalidateCapture(c.dst, c.ci.stride * cols);
+                    flushOwnCache();
             }
             else if(!captureStart(top, col0, cols, e->capture[0], &c))
             {

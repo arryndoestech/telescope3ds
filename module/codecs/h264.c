@@ -95,17 +95,16 @@ static inline uint32_t load32(const void *p)
 #define HIDE(x) (void)(x)
 #endif
 
-#define MAX_SLICES  4
+#define MAX_SLICES  6
+#define MIN_ROWS    2           // per slice
+#define TAPER(n, i) (2 * (n) - 1 - (i)) // size of slice i of n
+#define TAPER_SUM(n) ((n) * (3 * (n) - 1) / 2)
 #define MAX_MBY     25
 #define MBX         15
 #define GUARD       16          // around the reference picture, luma
 #define REF_STRIDE  (MBX * 16 + 2 * GUARD)
 #define REFC_STRIDE (REF_STRIDE / 2)
-#define MV_MAX_Y    29          // full pixels: + 3 for the 6-tap filter = two macroblock rows
-#define DELAY       2           // rows of macroblocks that wait for the next ones
-#define ROW_SIZE    (MBX * 384)
-#define ROW_STRIDE  (MBX * 16)
-#define ROWS        (DELAY + (DELAY + 1)) // the slice's first rows (needed by the slice above), then a ring
+#define MV_MAX_Y    29          // full pixels
 #define SLICE_GAP   1024        // free bytes in front of each slice's data, for the escape bytes
 #define MB_MAX_BYTES 1600       // > 384 coefficients of up to 28 bits + headers
 #define PIC_INIT_QP 26
@@ -150,14 +149,11 @@ typedef struct Enc Enc;
 typedef struct
 {
     Scratch s;
-    _Alignas(8) pix_t rows[ROWS][ROW_SIZE]; // per row of macroblocks: Y, then rows of U and V side by side
     Enc *e;
     bs_t bs[1];
     uint8_t *out, *outEnd;
     uint32_t outBytes;          // 0: no room
     uint32_t firstRow, endRow;
-    uint32_t waiting;           // rows not yet in the reference picture (bit: row)
-    uint32_t coded[MAX_MBY];    // macroblocks of the row that changed the picture (bit: column)
     int qpPrev, skipRun;
     Mv mvTop[MBX + 1], mvLeft, mvTopLeft;
     uint8_t nnzTop[MBX][8], nnzLeft[8];
@@ -174,12 +170,14 @@ struct Enc
     int qp, qpTables;           // qpTables: qp * 2 + key of `quant`
     Quant quant[2];
     const CodecFrame *frame;
-    pix_t *ref[3];
+    // Two pictures in turn: the last one, and the one being made. All slices read the first and write their own
+    // rows of the second, so they can run in any order. The second still has the picture before the last one.
+    pix_t *ref[3], *cur[3];
+    uint32_t coded[2][MAX_MBY]; // macroblocks that changed the picture (bit: column): last picture, this one
     uint32_t hash[MBX * MAX_MBY];
     uint8_t mbQp[MBX * MAX_MBY]; // quantizer the block was last coded with
     Mv mvLast[MBX * MAX_MBY];
     uint32_t rowCost[MAX_MBY];  // of the last frame, to give every core as much work
-    pix_t *refMem;
     Slice *slice;
 };
 
@@ -797,25 +795,27 @@ static void setQuant(Enc *e, int qp, bool key)
 }
 
 // ---------------------------------------------------------------------------
-// The picture: the reference, and the rows that wait to go into it
+// The picture
 
-static inline pix_t *rowMem(Slice *s, uint32_t y)
+static inline pix_t *curBlock(const Enc *e, uint32_t plane, uint32_t x, uint32_t y)
 {
-    uint32_t i = y - s->firstRow;
-    return s->rows[i < DELAY ? i : DELAY + i % (DELAY + 1)];
+    return e->cur[plane] + (plane ? (y * REFC_STRIDE + x) * 8 : (y * REF_STRIDE + x) * 16);
 }
 
-// Where the finished pixels of a macroblock of this slice are (not older than DELAY rows, or unchanged)
-static const pix_t *finished(Slice *s, uint32_t x, uint32_t y, uint32_t plane, uint32_t *stride)
+// A macroblock that stays as it is: in the picture before the last one it may have been different
+static void keepBlock(const Enc *e, uint32_t x, uint32_t y)
 {
-    if(s->coded[y] >> x & 1)
+    if(!(e->coded[0][y] >> x & 1))
+        return;
+    for(uint32_t p = 0; p < 3; p++)
     {
-        *stride = ROW_STRIDE;
-        return rowMem(s, y) + (plane == 0 ? x * 16 : ROW_STRIDE * 16 + (plane - 1) * (ROW_STRIDE / 2) + x * 8);
+        pix_t *d = curBlock(e, p, x, y);
+        const pix_t *from = e->ref[p] + (d - e->cur[p]);
+        if(p == 0)
+            copy16(d, REF_STRIDE, from, REF_STRIDE, 16);
+        else
+            copy8(d, REFC_STRIDE, from, REFC_STRIDE, 8);
     }
-    *stride = plane ? REFC_STRIDE : REF_STRIDE;
-    uint32_t n = plane ? 8 : 16;
-    return s->e->ref[plane] + y * n * *stride + x * n;
 }
 
 static void extendSides(pix_t *row, uint32_t stride, uint32_t width, uint32_t guard, uint32_t rows, uint32_t which)
@@ -829,32 +829,18 @@ static void extendSides(pix_t *row, uint32_t stride, uint32_t width, uint32_t gu
     }
 }
 
-// Writes the changed macroblocks of a row into the reference picture, and its guard area
-static void commitRow(Slice *s, uint32_t y)
+// The guard area around a finished row
+static void finishRow(const Enc *e, uint32_t y)
 {
-    Enc *e = s->e;
-    uint32_t m = s->coded[y];
-    s->waiting &= ~(1u << y);
+    uint32_t m = e->coded[0][y] | e->coded[1][y]; // macroblocks that were written
     if(m == 0)
         return;
-    const pix_t *src = rowMem(s, y);
-    pix_t *dy = e->ref[0] + y * 16 * REF_STRIDE, *du = e->ref[1] + y * 8 * REFC_STRIDE, *dv = e->ref[2] + y * 8 * REFC_STRIDE;
-    for(uint32_t x = 0; x < MBX; x++)
-    {
-        if(!(m >> x & 1))
-            continue;
-        copy16(dy + x * 16, REF_STRIDE, src + x * 16, ROW_STRIDE, 16);
-        copy8(du + x * 8, REFC_STRIDE, src + ROW_STRIDE * 16 + x * 8, ROW_STRIDE, 8);
-        copy8(dv + x * 8, REFC_STRIDE, src + ROW_STRIDE * 16 + ROW_STRIDE / 2 + x * 8, ROW_STRIDE, 8);
-    }
-    uint32_t sides = (m & 1) | (m >> (MBX - 1) & 1) << 1;
-    extendSides(dy, REF_STRIDE, MBX * 16, GUARD, 16, sides);
-    extendSides(du, REFC_STRIDE, MBX * 8, GUARD / 2, 8, sides);
-    extendSides(dv, REFC_STRIDE, MBX * 8, GUARD / 2, 8, sides);
     for(uint32_t p = 0; p < 3; p++)
     {
         uint32_t stride = p ? REFC_STRIDE : REF_STRIDE, guard = p ? GUARD / 2 : GUARD, n = p ? 8 : 16;
-        pix_t *d = (p == 0 ? dy : p == 1 ? du : dv) - guard;
+        pix_t *d = curBlock(e, p, 0, y);
+        extendSides(d, stride, MBX * n, guard, n, (m & 1) | (m >> (MBX - 1) & 1) << 1);
+        d -= guard;
         for(uint32_t i = 1; y == 0 && i <= guard; i++)
             memcpy(d - i * stride, d, stride);
         d += (n - 1) * stride;
@@ -1060,27 +1046,19 @@ static void loadNeighbours(Slice *s, uint32_t x, uint32_t y, int avail)
     Scratch *m = &s->s;
     for(uint32_t p = 0; p < 3; p++)
     {
-        uint32_t stride, n = p ? 8 : 16, at = p ? 8 + p * 8 : 0;
+        uint32_t stride = p ? REFC_STRIDE : REF_STRIDE, n = p ? 8 : 16, at = p ? 8 + p * 8 : 0;
+        const pix_t *d = curBlock(s->e, p, x, y), *l = d - 1;
         if(avail & AVAIL_L)
-        {
-            const pix_t *l = finished(s, x - 1, y, p, &stride) + n - 1;
             for(uint32_t i = 0; i < n; i++)
                 m->left[at + i] = l[i * stride];
-        }
         if(avail & AVAIL_T)
-        {
-            const pix_t *t = finished(s, x, y - 1, p, &stride);
-            memcpy(m->top + at, t + (n - 1) * stride, n);
-        }
+            memcpy(m->top + at, d - stride, n);
     }
-    uint32_t stride;
+    const pix_t *above = curBlock(s->e, 0, x, y) - REF_STRIDE;
     if(avail & AVAIL_TR)
-        memcpy(m->top + 32, finished(s, x + 1, y - 1, 0, &stride) + 15 * stride, 4);
+        memcpy(m->top + 32, above + 16, 4);
     if(avail & AVAIL_TL)
-    {
-        const pix_t *t = finished(s, x - 1, y - 1, 0, &stride);
-        m->topLeft = t[15 * stride + 15];
-    }
+        m->topLeft = above[-1];
 }
 
 // Intra 16x16 mode from the gradients of the source (minih264)
@@ -1095,7 +1073,7 @@ static int chooseMode16(const pix_t *p, int avail, int qp)
     return 2;
 }
 
-// Intra 4x4, key frames only. Writes the finished pixels to out (rows of ROW_STRIDE), returns the cost.
+// Intra 4x4, key frames only. Writes the finished pixels to work, returns the cost.
 static uint32_t encodeIntra4(Slice *s, uint32_t x, int avail, pix_t *work, uint32_t *nzOut)
 {
     const Enc *e = s->e;
@@ -1183,15 +1161,15 @@ static __attribute__((noinline)) void putCoeffs(bs_t *bs, int16_t *qv, int count
     h264e_bs_put_bits(bs, table == 230 ? 6 : (unsigned)(v & 15) + 1, (unsigned)(table == 230 ? v : v >> 4));
 }
 
-static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv mvd, const pix_t *pred,
+static __attribute__((noinline)) void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv mvd, const pix_t *pred,
                       const uint32_t sad4[4], uint32_t nz4)
 {
-    const Enc *e = s->e;
+    Enc *e = s->e;
     Scratch *m = &s->s;
     const Quant *ql = &e->quant[0], *qc = &e->quant[1];
-    pix_t *out = rowMem(s, y) + x * 16;
+    pix_t *out = curBlock(e, 0, x, y);
     uint32_t nz = nz4, cbpl = 0, cbpc = 0;
-    s->coded[y] |= 1u << x;
+    e->coded[1][y] |= 1u << x;
 
     if(type == MB_INTER)
     {
@@ -1221,9 +1199,9 @@ static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv m
         {
             uint32_t at = (n & 3) * 4, row = (n >> 2) * 4;
             if(nz >> n & 1)
-                reconstruct4x4(m->qy[n].dq, pred + row * 16 + at, out + row * ROW_STRIDE + at, ROW_STRIDE);
+                reconstruct4x4(m->qy[n].dq, pred + row * 16 + at, out + row * REF_STRIDE + at, REF_STRIDE);
             else
-                copy4x4(pred + row * 16 + at, out + row * ROW_STRIDE + at, ROW_STRIDE);
+                copy4x4(pred + row * 16 + at, out + row * REF_STRIDE + at, REF_STRIDE);
         }
     }
     else if(type == MB_INTRA16)
@@ -1241,13 +1219,13 @@ static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv m
         {
             uint32_t at = (n & 3) * 4, row = (n >> 2) * 4;
             if((nz >> n & 1) || m->qy[n].dq[0] != 0)
-                reconstruct4x4(m->qy[n].dq, pred + row * 16 + at, out + row * ROW_STRIDE + at, ROW_STRIDE);
+                reconstruct4x4(m->qy[n].dq, pred + row * 16 + at, out + row * REF_STRIDE + at, REF_STRIDE);
             else
-                copy4x4(pred + row * 16 + at, out + row * ROW_STRIDE + at, ROW_STRIDE);
+                copy4x4(pred + row * 16 + at, out + row * REF_STRIDE + at, REF_STRIDE);
         }
     }
     else
-        copy16(out, ROW_STRIDE, pred, 16, 16);
+        copy16(out, REF_STRIDE, pred, 16, 16);
     for(uint32_t b = 0; b < 4; b++)
         if(nz & 0x33u << ((b & 1) * 2 + (b >> 1) * 8))
             cbpl |= 1u << b;
@@ -1256,7 +1234,7 @@ static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv m
     for(uint32_t p = 0; p < 2; p++)
     {
         const pix_t *in = m->inpC + p * 8, *pc = m->predC + p * 8;
-        pix_t *o = rowMem(s, y) + ROW_STRIDE * 16 + p * (ROW_STRIDE / 2) + x * 8;
+        pix_t *o = curBlock(e, 1 + p, x, y);
         quant_t *q = p ? m->qv : m->qu;
         int16_t *dc = p ? m->dcv : m->dcu, *qdc = p ? m->quantDcV : m->quantDcU;
         nzc[p] = 0;
@@ -1264,7 +1242,7 @@ static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv m
             qdc[i] = 0;
         if(type == MB_INTER && sad8(in, 16, pc) < g_skip_thr_inter[e->qp])
         {
-            copy8(o, ROW_STRIDE, pc, 16, 8);
+            copy8(o, REFC_STRIDE, pc, 16, 8);
             continue;
         }
         for(uint32_t n = 0; n < 4; n++)
@@ -1285,9 +1263,9 @@ static void codeBlock(Slice *s, uint32_t x, uint32_t y, int type, int mode, Mv m
         {
             uint32_t at = (n & 1) * 4, row = (n >> 1) * 4;
             if((nzc[p] >> n & 1) || q[n].dq[0] != 0)
-                reconstruct4x4(q[n].dq, pc + row * 16 + at, o + row * ROW_STRIDE + at, ROW_STRIDE);
+                reconstruct4x4(q[n].dq, pc + row * 16 + at, o + row * REFC_STRIDE + at, REFC_STRIDE);
             else
-                copy4x4(pc + row * 16 + at, o + row * ROW_STRIDE + at, ROW_STRIDE);
+                copy4x4(pc + row * 16 + at, o + row * REFC_STRIDE + at, REFC_STRIDE);
         }
     }
     cbpc = MIN(cbpc, 2);
@@ -1437,7 +1415,7 @@ static void encodeInter(Slice *s, uint32_t x, uint32_t y, bool same)
         skip = pred;
     if(same)
     {
-        // The reference already has these pixels: nothing to do but say so
+        keepBlock(e, x, y);
         if(skip.u32 == 0)
             s->skipRun++;
         else
@@ -1479,15 +1457,16 @@ static void encodeInter(Slice *s, uint32_t x, uint32_t y, bool same)
             {
                 if(skip.u32 != 0)
                 {
-                    pix_t *o = rowMem(s, y);
                     if(skipSub)
-                        copy16(o + x * 16, ROW_STRIDE, m->pred[0], 16, 16);
+                        copy16(curBlock(e, 0, x, y), REF_STRIDE, m->pred[0], 16, 16);
                     else
-                        copy16(o + x * 16, ROW_STRIDE, REF_AT(skip), REF_STRIDE, 16);
-                    copy8(o + ROW_STRIDE * 16 + x * 8, ROW_STRIDE, m->predC, 16, 8);
-                    copy8(o + ROW_STRIDE * 16 + ROW_STRIDE / 2 + x * 8, ROW_STRIDE, m->predC + 8, 16, 8);
-                    s->coded[y] |= 1u << x;
+                        copy16(curBlock(e, 0, x, y), REF_STRIDE, REF_AT(skip), REF_STRIDE, 16);
+                    copy8(curBlock(e, 1, x, y), REFC_STRIDE, m->predC, 16, 8);
+                    copy8(curBlock(e, 2, x, y), REFC_STRIDE, m->predC + 8, 16, 8);
+                    e->coded[1][y] |= 1u << x;
                 }
+                else
+                    keepBlock(e, x, y);
                 s->skipRun++;
                 setMv(s, x, n, skip);
                 clearNnz(s, x);
@@ -1632,7 +1611,6 @@ static void encodeSlice(void *arg, uint32_t index)
     h264e_bs_init_bits(s->bs, s->out);
     putSliceHeader(s);
     s->skipRun = 0;
-    s->waiting = 0;
     s->outBytes = 0;
     s->mode4Left = ~0u;
     memset(s->mode4Top, 0xFF, sizeof(s->mode4Top));
@@ -1640,15 +1618,7 @@ static void encodeSlice(void *arg, uint32_t index)
     s->mvTop[MBX].u32 = MV_INTRA;
     for(uint32_t y = s->firstRow; y < s->endRow; y++)
     {
-        // Rows that no macroblock from here on refers to any more
-        if(y > s->firstRow + DELAY)
-        {
-            uint32_t r = y - DELAY - 1;
-            if(s->firstRow == 0 || r >= s->firstRow + DELAY)
-                commitRow(s, r);
-        }
-        s->coded[y] = 0;
-        s->waiting |= 1u << y;
+        e->coded[1][y] = 0;
         memset(s->nnzLeft, 64, sizeof(s->nnzLeft));
         s->mode4Left = ~0u;
         s->mvLeft.u32 = s->mvTopLeft.u32 = MV_INTRA;
@@ -1675,6 +1645,7 @@ static void encodeSlice(void *arg, uint32_t index)
             cost += same ? 1 : 8 + (h264e_bs_get_pos_bits(s->bs) - before) / 32;
         }
         e->rowCost[y] = cost;
+        finishRow(e, y);
     }
     if(s->skipRun)
         UE((uint32_t)s->skipRun);
@@ -1683,12 +1654,18 @@ static void encodeSlice(void *arg, uint32_t index)
 
 // ---------------------------------------------------------------------------
 
+// More slices than cores: one that loses its core to the game for a while only holds up a small part
+static uint32_t numSlices(uint32_t cores)
+{
+    return cores <= 1 ? 1 : MIN(2 * cores, (uint32_t)MAX_SLICES);
+}
+
 static size_t workSize(uint32_t w, uint32_t h, uint32_t cores)
 {
-    if(w != MBX * 16 || h % 16 != 0 || h > MAX_MBY * 16 || h < 128)
+    if(w != MBX * 16 || h % 16 != 0 || h > MAX_MBY * 16 || h < MAX_SLICES * MIN_ROWS * 16)
         return 0;
-    return ((sizeof(Enc) + 31) & ~(size_t)31) + MIN(MAX(cores, 1u), (uint32_t)MAX_SLICES) * sizeof(Slice) +
-           (size_t)REF_STRIDE * (h + 2 * GUARD) * 3 / 2;
+    return ((sizeof(Enc) + 31) & ~(size_t)31) + numSlices(cores) * ((sizeof(Slice) + 31) & ~(size_t)31) +
+           2 * (size_t)REF_STRIDE * (h + 2 * GUARD) * 3 / 2;
 }
 
 static bool init(void *work, size_t size, uint32_t w, uint32_t h, const CodecEnv *env)
@@ -1700,18 +1677,22 @@ static bool init(void *work, size_t size, uint32_t w, uint32_t h, const CodecEnv
     e->env = *env;
     e->width = w;
     e->mby = h / 16;
-    e->slices = MIN(MAX(env->cores, 1u), (uint32_t)MAX_SLICES);
+    e->slices = numSlices(env->cores);
     e->needKey = true;
     e->qpTables = -1;
     e->slice = (Slice *)((uint8_t *)work + ((sizeof(Enc) + 31) & ~(size_t)31));
-    e->refMem = (pix_t *)(e->slice + e->slices);
-    memset(e->refMem, 0, (size_t)REF_STRIDE * (h + 2 * GUARD) * 3 / 2);
+    size_t luma = REF_STRIDE * (h + 2 * GUARD);
+    pix_t *pictures = (pix_t *)(e->slice + e->slices);
+    memset(pictures, 0, 2 * luma * 3 / 2);
     for(uint32_t i = 0; i < e->slices; i++)
         e->slice[i].e = e;
-    uint32_t luma = REF_STRIDE * (h + 2 * GUARD);
-    e->ref[0] = e->refMem + GUARD * REF_STRIDE + GUARD;
-    e->ref[1] = e->refMem + luma + GUARD / 2 * REFC_STRIDE + GUARD / 2;
-    e->ref[2] = e->ref[1] + luma / 4;
+    for(uint32_t i = 0; i < 2; i++, pictures += luma * 3 / 2)
+    {
+        pix_t **plane = i ? e->cur : e->ref;
+        plane[0] = pictures + GUARD * REF_STRIDE + GUARD;
+        plane[1] = pictures + luma + GUARD / 2 * REFC_STRIDE + GUARD / 2;
+        plane[2] = plane[1] + luma / 4;
+    }
     for(uint32_t i = 0; i < e->mby; i++)
         e->rowCost[i] = 1;
     return true;
@@ -1720,16 +1701,17 @@ static bool init(void *work, size_t size, uint32_t w, uint32_t h, const CodecEnv
 static size_t encodeOnce(Enc *e, uint8_t *out, size_t cap)
 {
     uint8_t *end = out + cap, *d = out;
-    uint32_t total = 0, sum = 0, row = 0;
+    uint32_t total = 0, sum = 0, row = 0, n = e->slices, share = 0;
     for(uint32_t y = 0; y < e->mby; y++)
         total += e->rowCost[y] + 2;
     for(uint32_t i = 0; i < e->slices; i++)
     {
-        // At least 4 rows each: the first DELAY rows and the ring do not overlap in time
+        // The later ones are smaller, down to half of the first: the cores finish at about the same time
         Slice *s = &e->slice[i];
-        uint32_t rest = (e->slices - 1 - i) * 4;
+        uint32_t rest = (n - 1 - i) * MIN_ROWS;
+        share += TAPER(n, i);
         s->firstRow = row;
-        while(row < e->mby - rest && (row < s->firstRow + 4 || i == e->slices - 1 || sum * e->slices < total * (i + 1)))
+        while(row < e->mby - rest && (row < s->firstRow + MIN_ROWS || i == n - 1 || sum * TAPER_SUM(n) < total * share))
             sum += e->rowCost[row++] + 2;
         s->endRow = row;
         uintptr_t a = (uintptr_t)out + cap * s->firstRow / e->mby + SLICE_GAP, b = (uintptr_t)out + cap * row / e->mby;
@@ -1744,9 +1726,6 @@ static size_t encodeOnce(Enc *e, uint8_t *out, size_t cap)
     {
         if(e->slice[i].outBytes == 0)
             return 0;
-        for(uint32_t y = e->slice[i].firstRow; y < e->slice[i].endRow; y++)
-            if(e->slice[i].waiting >> y & 1)
-                commitRow(&e->slice[i], y);
     }
     if(e->key)
         d = putHeaders(e, d, end);
@@ -1773,7 +1752,7 @@ static size_t encode(void *work, const CodecFrame *frame, int quality, bool key,
     e->frame = frame;
     int qp = qualityToQp(quality);
     size_t size = 0;
-    // No room: again as a key frame with less quality (the reference picture may be half done)
+    // No room: again as a key frame with less quality
     for(int attempt = 0; attempt < 4 && size == 0; attempt++)
     {
         e->key = key || e->needKey;
@@ -1787,6 +1766,14 @@ static size_t encode(void *work, const CodecFrame *frame, int quality, bool key,
         e->needKey = size == 0;
         qp += 8;
     }
+    if(size != 0)
+        for(uint32_t p = 0; p < 3; p++)
+        {
+            pix_t *last = e->ref[p];
+            e->ref[p] = e->cur[p];
+            e->cur[p] = last;
+        }
+    memcpy(e->coded[0], e->coded[1], sizeof(e->coded[0]));
     e->frameNum++;
     return size;
 }
