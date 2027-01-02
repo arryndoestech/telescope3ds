@@ -1,8 +1,8 @@
 # Telescope3DS
 
-Play your 3DS games on the real console from the comfort of your PC, via Wi-Fi.
+Stream your New 3DS to your PC or browser over Wi-Fi: see, hear and control your games on the real console.
 
-![Telescope3DS in a web browser](docs/web-viewer.png)
+![A 3D game on the console, played in a web browser](docs/web-viewer.webp)
 
 ## Setup
 
@@ -16,7 +16,9 @@ You need a New 3DS or New 2DS with Luma 13.0 or newer, and any device with a web
    install `telescope3ds.cia` with FBI, or copy `telescope3ds.3dsx` to the folder `3ds` on the SD card.
 2. Open **Telescope3DS** on the console. The first time, it may offer to turn on Luma's option "Enable loading
    external FIRMs and modules" and to restart the console: press **X**, then open it again.
-3. The server is running now. Open the address that the app shows (like `http://192.168.178.20`) in your browser.
+3. The server is running now. Open the address that the app shows (like `http://192.168.178.20`) in your browser:
+
+   ![Telescope3DS in a web browser](docs/web-viewer.png)
 
 You can close the app and play. Open it again each time you have switched the console off.
 
