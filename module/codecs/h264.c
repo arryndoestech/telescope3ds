@@ -33,8 +33,6 @@
 ARM_OP2(shadd16)
 ARM_OP2(qadd16)
 ARM_OP2(uadd8)
-ARM_OP2(uadd16)
-ARM_OP2(uqsub16)
 static inline uint32_t usada8(uint32_t a, uint32_t b, uint32_t c)
 {
     uint32_t r;
@@ -42,6 +40,7 @@ static inline uint32_t usada8(uint32_t a, uint32_t b, uint32_t c)
     return r;
 }
 static inline int32_t smulbt(int32_t a, uint32_t b) { int32_t r; __asm__("smulbt %0, %1, %2" : "=r"(r) : "r"(a), "r"(b)); return r; }
+static inline int32_t smultt(uint32_t a, uint32_t b) { int32_t r; __asm__("smultt %0, %1, %2" : "=r"(r) : "r"(a), "r"(b)); return r; }
 #define ARM_UXTAB16(name, rotation) static inline uint32_t name(uint32_t a, uint32_t b) \
     { uint32_t r; __asm__("uxtab16 %0, %1, %2" rotation : "=r"(r) : "r"(a), "r"(b)); return r; }
 ARM_UXTAB16(uxtab16, "")
@@ -50,14 +49,9 @@ ARM_UXTAB16(uxtab16r8, ", ror #8")
 #else
 static inline uint32_t shadd16(uint32_t a, uint32_t b) { return pack16((lo16(a) + lo16(b)) >> 1, (hi16(a) + hi16(b)) >> 1); }
 static inline int32_t smulbt(int32_t a, uint32_t b) { return lo16((uint32_t)a) * hi16(b); }
+static inline int32_t smultt(uint32_t a, uint32_t b) { return hi16(a) * hi16(b); }
 static inline uint32_t uxtab16(uint32_t a, uint32_t b) { return pack16(lo16(a) + (int32_t)(b & 0xFF), hi16(a) + (int32_t)(b >> 16 & 0xFF)); }
 static inline uint32_t uxtab16r8(uint32_t a, uint32_t b) { return uxtab16(a, b >> 8); }
-static inline uint32_t uadd16(uint32_t a, uint32_t b) { return ((a + b) & 0xFFFF) | ((a >> 16) + (b >> 16)) << 16; }
-static inline uint32_t uqsub16(uint32_t a, uint32_t b)
-{
-    uint32_t l = a & 0xFFFF, m = b & 0xFFFF, h = a >> 16, i = b >> 16;
-    return (l > m ? l - m : 0) | (h > i ? h - i : 0) << 16;
-}
 static inline int32_t sat16(int32_t v) { return v > 32767 ? 32767 : (v < -32768 ? -32768 : v); }
 static inline uint32_t qadd16(uint32_t a, uint32_t b) { return pack16(sat16(lo16(a) + lo16(b)), sat16(hi16(a) + hi16(b))); }
 static inline uint32_t usada8(uint32_t a, uint32_t b, uint32_t c)
@@ -94,6 +88,13 @@ static inline uint32_t load32(const void *p)
 #endif
 }
 
+// Keeps a constant in a register: the compiler would build it from two immediates every time
+#if defined(__arm__)
+#define HIDE(x) __asm__("" : "+r"(x))
+#else
+#define HIDE(x) (void)(x)
+#endif
+
 #define MAX_SLICES  4
 #define MAX_MBY     25
 #define MBX         15
@@ -122,7 +123,6 @@ typedef union
 typedef struct
 {
     _Alignas(4) uint16_t qdat[8]; // as in minih264: 3 pairs of multipliers, rounding inter, intra
-    uint32_t zero[2];           // largest coefficients that become 0: classes 0 and 1, 1 and 2
     uint16_t thr[2][3];         // a 4x4 / 8x8 block of smaller coefficients (by class) is dropped
 } Quant;
 
@@ -345,6 +345,53 @@ static inline __attribute__((always_inline)) void loadRgb16(const uint8_t *src, 
         }
 }
 
+// RGB565, which most games use: two pixels per register all the way. In each half, red * 630 + green * 608 +
+// blue * 240 is the brightness * 256 and just fits. (608 green: the green bits where they are, * 19.)
+static __attribute__((noinline)) void loadRgb565(const uint8_t *src, uint32_t stride, Scratch *s)
+{
+    const uint32_t kCb = PACK16((int32_t)(0.564 / 4 * 255 / 31 * 8192 + 0.5), -(int32_t)(0.564 / 4 * 8192 + 0.5));
+    const uint32_t kCr = PACK16((int32_t)(0.713 / 4 * 255 / 31 * 8192 + 0.5), -(int32_t)(0.713 / 4 * 8192 + 0.5));
+    const int32_t biasC = 4096 + (128 << 13);
+    uint32_t maskRb = 0x001F001F, maskG = 0x07E007E0, bias = 0x00800080, kR = 630;
+    HIDE(maskRb); HIDE(maskG); HIDE(bias); HIDE(kR);
+    // Brightness of pixels 0 and 2 or 1 and 3 in the upper bytes of v
+#define LUMA2(px, v)                                                            \
+        uint32_t v = (px) & maskG, v##R = maskRb & (px) >> 11, v##B = (px) & maskRb; \
+        v += (v << 1) + (v << 4) + bias;                                        \
+        v += v##R * kR;                                                         \
+        v += (v##B << 8) - (v##B << 4);
+    // One pointer for everything, for want of registers: two color bytes per four pixels
+    for(pix_t *c = s->inpC; c != s->inpC + 128;)
+    {
+        pix4_t *d = (pix4_t *)(s->inp + 2 * (c - s->inpC));
+        const u32a *p = (const u32a *)src;
+        uint32_t a = p[0], b = p[1];
+        uint32_t even = pkhbt(a, b), odd = pkhtb(b, a);
+        LUMA2(even, e0)
+        LUMA2(odd, o0)
+        e0 = uxtb16r8(e0), o0 = uxtb16r8(o0);
+        d[0] = e0 | o0 << 8;
+        uint32_t sumY = e0 + o0, sumR = e0R + o0R, sumB = e0B + o0B; // pixels 0 + 1, 2 + 3
+        p = (const u32a *)(src + stride);
+        a = p[0], b = p[1];
+        even = pkhbt(a, b), odd = pkhtb(b, a);
+        LUMA2(even, e1)
+        LUMA2(odd, o1)
+        e1 = uxtb16r8(e1), o1 = uxtb16r8(o1);
+        d[4] = e1 | o1 << 8;
+        sumY += e1 + o1, sumR += e1R + o1R, sumB += e1B + o1B;
+        // Cb = 0.564 (B - Y) + 128, Cr = 0.713 (R - Y) + 128; 256 for pure blue or red
+        c[0] = clip255(smlad(pkhbt(sumB, sumY), kCb, biasC) >> 13);
+        c[1] = clip255(smlad(pkhtb(sumY, sumB), kCb, biasC) >> 13);
+        c[8] = clip255(smlad(pkhbt(sumR, sumY), kCr, biasC) >> 13);
+        c[9] = clip255(smlad(pkhtb(sumY, sumR), kCr, biasC) >> 13);
+        src += 8, c += 2;
+        if(!((uintptr_t)c & 7)) // Scratch is aligned
+            src += 2 * stride - 32, c += 8;
+    }
+#undef LUMA2
+}
+
 static __attribute__((noinline)) void loadBlock(const CodecFrame *f, uint32_t x, uint32_t y, Scratch *s)
 {
     const uint8_t *src = f->fb + y * 16 * f->stride + x * 16 * bytesPerPixel(f->format);
@@ -359,7 +406,7 @@ static __attribute__((noinline)) void loadBlock(const CodecFrame *f, uint32_t x,
         return;
     }
     if(f->format == JPEG_FMT_RGB565)
-        loadRgb16(src, f->stride, s, JPEG_FMT_RGB565);
+        loadRgb565(src, f->stride, s);
     else if(f->format == JPEG_FMT_RGB5A1)
         loadRgb16(src, f->stride, s, JPEG_FMT_RGB5A1);
     else
@@ -452,61 +499,66 @@ static __attribute__((noinline)) void sad8x4(const pix_t *a, uint32_t stride, co
     }
 }
 
-// H.264's half-pel filter (1 -5 20 20 -5 1), two pixels per register. The sum is biased by 80 * 32,
-// so that no lane is ever negative and plain arithmetic does both at once.
+// H.264's half-pel filter (1 -5 20 20 -5 1) of four pixels from a..f. The sums are biased by 80 * 32, so that no
+// lane is ever negative and plain arithmetic does two pixels at once. Returns 255 - the result: that costs
+// nothing here, and the average that usually follows needs it.
 #define TAP6(ext, extAdd)                                                       \
     ({                                                                          \
         uint32_t v = (extAdd(ext(c), d) << 2) - extAdd(ext(b), e);              \
-        v += (v << 2) + 0x0A100A10u; /* 2560 + 16 */                            \
+        v += (v << 2) + bias;                                                   \
         v = extAdd(extAdd(v, a), f);                                            \
-        USAT16(8, ssub16((v >> 5) & 0x07FF07FFu, 0x00500050u));                 \
+        USAT16(8, ssub16(top, (v >> 5) & 0x07FF07FFu));                         \
     })
+#define TAP6X4 ({ uint32_t even = TAP6(uxtb16, uxtab16), odd = TAP6(uxtb16r8, uxtab16r8); even | odd << 8; })
 
-// (a + b + 1) >> 1 per byte
-static inline uint32_t avgUp(uint32_t a, uint32_t b) { return ~uhadd8(~a, ~b); }
-
-// Four bytes some rows further, with the address modes of the ARM11: otherwise the compiler keeps a
-// register per row, more than there are
+// Four bytes from p, then p += step. The ARM11 needs a cycle more for rows before or two after an address, and
+// the compiler a register for each.
 #if defined(__arm__) && !defined(__thumb__)
-#define LOAD_ROW(p, sign, stride, shift) \
-    ({ uint32_t r_; __asm__("ldr %0, [%1, " sign "%2, lsl #" #shift "]" : "=r"(r_) : "r"(p), "r"(stride), "m"(*(const pix_t (*)[])(p))); r_; })
+#define LOAD_STEP(p, step) ({ uint32_t r_; __asm__("ldr %0, [%1], %2" : "=r"(r_), "+r"(p) : "r"(step), "m"(*(const pix_t (*)[])(p))); r_; })
 #else
-#define LOAD_ROW(p, sign, stride, shift) load32((p) + (sign[0] ? -1 : 1) * ((int)(stride) << (shift)))
+#define LOAD_STEP(p, step) ({ uint32_t r_ = load32(p); (p) += (step); r_; })
 #endif
 
 // 16x16 pixels halfway between p[0] and p[1], averaged with those at `other` (NULL: not)
 static __attribute__((noinline)) void halfAcross(const pix_t *p, int stride, const pix_t *other, int otherStride, pix_t *dst)
 {
+    uint32_t bias = 0x0A100A10u, top = 0x014F014Fu; // 2560 + 16; 255 + 80
+    HIDE(bias);
+    HIDE(top);
     for(pix_t *end = dst + 256; dst != end; p += stride - 16, other += other ? otherStride - 16 : 0)
         for(int x = 0; x < 4; x++, p += 4, dst += 4)
         {
             uint32_t a = load32(p - 2), b = load32(p - 1), c = load32(p), d = load32(p + 1), e = load32(p + 2), f = load32(p + 3);
-            uint32_t even = TAP6(uxtb16, uxtab16), odd = TAP6(uxtb16r8, uxtab16r8), h = even | odd << 8;
+            uint32_t h = TAP6X4;
             if(other)
             {
-                h = avgUp(h, load32(other));
+                h = uhadd8(h, ~load32(other)); // ~uhadd8(~a, ~b) = (a + b + 1) >> 1
                 other += 4;
             }
-            *(pix4_t *)dst = h;
+            *(pix4_t *)dst = ~h;
         }
 }
 
 // The same between p[0] and p[stride]
 static __attribute__((noinline)) void halfDown(const pix_t *p, int stride, const pix_t *other, int otherStride, pix_t *dst)
 {
-    int stride3 = stride * 3;
+    uint32_t bias = 0x0A100A10u, top = 0x014F014Fu;
+    HIDE(bias);
+    HIDE(top);
+    int back = 4 - 5 * stride;
+    p -= 2 * stride;
     for(pix_t *end = dst + 256; dst != end; p += stride - 16, other += other ? otherStride - 16 : 0)
-        for(int x = 0; x < 4; x++, p += 4, dst += 4)
+        for(int x = 0; x < 4; x++, dst += 4)
         {
-            uint32_t a = LOAD_ROW(p, "-", stride, 1), b = LOAD_ROW(p, "-", stride, 0), c = load32(p);
-            uint32_t d = LOAD_ROW(p, "", stride, 0), e = LOAD_ROW(p, "", stride, 1), f = LOAD_ROW(p, "", stride3, 0);
-            uint32_t even = TAP6(uxtb16, uxtab16), odd = TAP6(uxtb16r8, uxtab16r8), h = even | odd << 8;
+            uint32_t a = LOAD_STEP(p, stride), b = LOAD_STEP(p, stride), c = LOAD_STEP(p, stride);
+            uint32_t d = LOAD_STEP(p, stride), e = LOAD_STEP(p, stride), f = LOAD_STEP(p, back);
+            uint32_t h = TAP6X4;
             if(other)
             {
-                h = avgUp(h, load32(other));
+                h = uhadd8(h, ~load32(other));
                 other += 4;
             }
-            *(pix4_t *)dst = h;
+            *(pix4_t *)dst = ~h;
         }
 }
 
@@ -632,44 +684,40 @@ static inline bool allSmall(const int16_t *dq, int first, const uint16_t *thr)
     return (over & 0x80008000u) == 0;
 }
 
-// Quantizes and dequantizes coefficients first..15; returns which are not 0 (h264e_vlc_encode's mask)
+// Quantizes and dequantizes coefficients first..15; returns which are not 0 (h264e_vlc_encode's mask).
+// Two at a time and without branches: whether a coefficient becomes 0 is a toss-up, and a wrong guess of the
+// processor costs as much as calculating it.
 static __attribute__((noinline)) uint32_t quantize4x4(quant_t *q, int first, const Quant *t)
 {
     uint32_t mask = 0, round = t->qdat[6];
+    const u32a *m = (const u32a *)t->qdat; // (quantize, dequantize) per class
+    uint32_t m0 = m[0], m1 = m[1], m2 = m[2];
+    u32a *p = (u32a *)q->qv;
     int16_t dc = q->dq[0];
     if(first)
         q->dq[0] = 0; // a DC coefficient, which is quantized elsewhere
-#define QUANT_PAIR(i)                                                                           \
+#define QUANT_PAIR(i, ma, mb, bitA, bitB)                                                       \
     {                                                                                           \
-        uint32_t w = p[8 + (i)], qv = 0, dq = 0;                                                \
-        if(uqsub16(uadd16(w, zero), zero2) != 0) /* else both become 0, as most do */           \
-        {                                                                                       \
-            int32_t v0 = smlabb(w, m0, (int32_t)(round ^ (uint32_t)((int32_t)(w << 16) >> 31) >> 16)) >> 16; \
-            int32_t v1 = smlatb(w, m1, (int32_t)(round ^ (uint32_t)((int32_t)w >> 31) >> 16)) >> 16; \
-            if(v0)                                                                              \
-                mask |= bit[2 * (i)];                                                           \
-            if(v1)                                                                              \
-                mask |= bit[2 * (i) + 1];                                                       \
-            qv = pkhbt((uint32_t)v0, (uint32_t)v1);                                             \
-            dq = pkhbt((uint32_t)smulbt(v0, m0), (uint32_t)smulbt(v1, m1));                     \
-        }                                                                                       \
+        uint32_t w = p[8 + (i)];                                                                \
+        uint32_t ra = round ^ (uint32_t)((int32_t)(w << 16) >> 31) >> 16; /* towards 0 */       \
+        uint32_t rb = round ^ (uint32_t)((int32_t)w >> 31) >> 16;                               \
+        uint32_t qv = pkhtb((uint32_t)smlatb(w, mb, (int32_t)rb), (uint32_t)smlabb(w, ma, (int32_t)ra)); \
+        if(qv << 16)                                                                            \
+            mask |= 1u << (bitA);                                                               \
+        if(qv >> 16)                                                                            \
+            mask |= 1u << (bitB);                                                               \
         p[i] = qv;                                                                              \
-        p[8 + (i)] = dq;                                                                        \
+        p[8 + (i)] = pkhbt((uint32_t)smulbt((int32_t)qv, ma), (uint32_t)smultt(qv, mb));        \
     }
-    for(int g = 0; g < 2; g++) // classes 0 and 1, then 1 and 2
-    {
-        u32a *p = (u32a *)q->qv + 2 * g;
-        const uint16_t *bit = h264e_g_scan_bit + 4 * g, *end = bit + 16;
-        uint32_t m0 = ((const u32a *)t->qdat)[g], m1 = ((const u32a *)t->qdat)[g + 1]; // (quantize, dequantize)
-        uint32_t zero = t->zero[g], zero2 = zero * 2;
-        do
-        {
-            QUANT_PAIR(0)
-            QUANT_PAIR(1)
-            p += 4;
-            bit += 8;
-        } while(bit != end);
-    }
+    // Classes and positions in coding order (h264e_g_scan_bit)
+    QUANT_PAIR(0, m0, m1, 0, 2)
+    QUANT_PAIR(1, m0, m1, 3, 9)
+    QUANT_PAIR(2, m1, m2, 1, 4)
+    QUANT_PAIR(3, m1, m2, 8, 10)
+    QUANT_PAIR(4, m0, m1, 5, 7)
+    QUANT_PAIR(5, m0, m1, 11, 14)
+    QUANT_PAIR(6, m1, m2, 6, 12)
+    QUANT_PAIR(7, m1, m2, 13, 15)
 #undef QUANT_PAIR
     if(first)
         q->dq[0] = dc;
@@ -701,12 +749,14 @@ static __attribute__((noinline)) void reconstruct4x4(const int16_t *dq, const pi
     uint32_t re[4], ro[4];
     inverse1d(e, re);
     inverse1d(o, ro);
+    uint32_t half = 0x00200020u;
+    HIDE(half);
 #pragma GCC unroll 4
     for(int i = 0; i < 4; i++)
     {
         uint32_t p = *(const pix4_t *)(pred + i * 16);
-        uint32_t x = USAT16(14, qadd16(sadd16(re[i], 0x00200020u), uxtb16(p) << 6));
-        uint32_t y = USAT16(14, qadd16(sadd16(ro[i], 0x00200020u), uxtb16r8(p) << 6));
+        uint32_t x = USAT16(14, qadd16(re[i], half + (uxtb16(p) << 6)));
+        uint32_t y = USAT16(14, qadd16(ro[i], half + (uxtb16r8(p) << 6)));
         *(pix4_t *)(out + i * stride) = ((x >> 6) & 0x00FF00FFu) | ((y << 2) & 0xFF00FF00u);
     }
 }
@@ -738,8 +788,6 @@ static void setQuant(Enc *e, int qp, bool key)
         }
         q->qdat[6] = key ? g_deadzonei[qp] : g_rnd_inter[qp];
         q->qdat[7] = g_deadzonei[qp];
-        for(int i = 0; i < 2; i++)
-            q->zero[i] = (65535u - q->qdat[6]) / q->qdat[2 * i] | (65535u - q->qdat[6]) / q->qdat[2 * i + 2] << 16;
         for(int i = 0; i < 3; i++)
         {
             q->thr[0][i] = rc_rnd2thr(g_thr_inter[qp] - 0x7fff, q->qdat[2 * i]);

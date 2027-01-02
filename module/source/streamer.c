@@ -898,6 +898,7 @@ typedef struct ScreenState {
     u32 lastPa;       // framebuffer captured last
     u32 lastImage;    // its image number (displayedImage)
     u64 due;          // frame rate limit: ideal time of the next frame
+    u64 shownAt;      // when the app showed the image to be taken; 0: unknown
     u64 lastVerified; // keep-alive mode: last time a still screen was compared in full
     u64 changedAt;    // other codecs: the last frame that changed something
     u8 stillQuality;  // quality of the full frame the client has, 0: it has block updates
@@ -967,26 +968,30 @@ static inline void releaseScreen(u32 s)
     __atomic_store_n(&screenState[s].claim, 0, __ATOMIC_RELEASE);
 }
 
-// Frame rate limit (0x34). The frames follow the app's flips: a timer alone
-// beats against them (30 of 60 fps would often become 20) or takes images
-// already shown for a while. A frame is allowed from half an image before its
-// ideal time, right after a flip, or late after the last flip (the app
-// stopped or is slow). The other part of the top screen already taken from
-// the same image is always allowed: the client needs both.
+// Frame rate limit (0x34). The images are chosen by when the app showed them,
+// not by when an encoder gets to them: otherwise the other screen, which keeps
+// the encoder busy, decides which ones are left out. An image is allowed from
+// half an image (8 ms) before the ideal time, and also if it is due and no
+// other one followed (the app stopped or is slow). The other part of the top
+// screen already taken from the same image is always allowed: the client needs
+// both.
 static bool rateAllows(u32 u, bool split, bool flipped, u32 image, u64 now)
 {
     ScreenState *st = &screenState[u];
     u32 fps = maxFps[u != 0];
+    st->shownAt = now;
     if(fps == 0)
         return true;
     if(!flipped)
         return now + SYSCLOCK_ARM11 / 1000 >= st->due;
+    bool seen = (u32)__atomic_load_n(&flipState[u != 0], __ATOMIC_ACQUIRE) == image; // by the flip monitor
+    u64 flip = seen ? __atomic_load_n(&flipTick[u != 0], __ATOMIC_RELAXED) : now;
+    bool inTime = flip + SYSCLOCK_ARM11 / 125 >= st->due;
+    if(inTime)
+        st->shownAt = flip;
     if(split && u != 0 && __atomic_load_n(&screenState[3 - u].lastImage, __ATOMIC_RELAXED) == image)
         return true;
-    if(now + SYSCLOCK_ARM11 / 125 < st->due)
-        return false;
-    u64 flip = __atomic_load_n(&flipTick[u != 0], __ATOMIC_RELAXED);
-    return now < flip + SYSCLOCK_ARM11 / 166 || now > flip + SYSCLOCK_ARM11 / 50; // 6 ms, 20 ms
+    return inTime || (now >= st->due && now > flip + SYSCLOCK_ARM11 / 50);
 }
 
 static void rateFrameTaken(u32 u, u64 now)
@@ -998,13 +1003,14 @@ static void rateFrameTaken(u32 u, u64 now)
         st->due = 0;
         return;
     }
-    // On an even grid, but at most 2 ms ahead of the real frames: 30 fps
-    // stays locked to every second flip of a 59.8 Hz screen
+    // On an even grid, but at most half an image (8 ms) ahead of the real ones:
+    // 30 fps stays locked to every second flip of a 59.8 Hz screen
     u64 interval = SYSCLOCK_ARM11 / fps;
-    u64 earliest = now + interval - SYSCLOCK_ARM11 / 500;
+    u64 shown = st->shownAt != 0 && st->shownAt <= now ? st->shownAt : now;
+    u64 earliest = shown + interval - SYSCLOCK_ARM11 / 125;
     st->due = st->due + interval > earliest ? st->due + interval : earliest;
-    if(st->due > now + interval + SYSCLOCK_ARM11 / 100) // the limit was raised
-        st->due = now + interval;
+    if(st->due > shown + interval + SYSCLOCK_ARM11 / 100) // the limit was raised
+        st->due = shown + interval;
 }
 
 // With the claim held: does screen s have an image worth encoding? A
@@ -1015,6 +1021,7 @@ static bool newFrameReady(u32 u, bool split, u64 now)
 {
     ScreenState *st = &screenState[u];
     u64 last = keepAlive && st->lastVerified > st->lastProduced ? st->lastVerified : st->lastProduced;
+    st->shownAt = 0;
     if(legacyPipeline || now - last >= REFRESH_TICKS)
         return true;
 

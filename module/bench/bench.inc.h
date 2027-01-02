@@ -8,7 +8,7 @@
 // Replies, all starting with 0x13 0x70 and a kind byte:
 //   0 u8 ok, u16 len, text  : start (sizes, clock, what the game displayed per second before)
 //   1 u8 flags (1 key), BenchFrame, packet, source image (if sourceSize != 0)
-//   2 u8 0, u16 len, text   : end
+//   2 u8 0, u16 len, text   : end, with the processor's event counters of thread 0 (pmu=), per image
 // The sizes of codecs with motion depend on how many images were skipped in between (BenchFrame.gap).
 
 #include "codec.h"
@@ -46,6 +46,36 @@ static struct {
     size_t size;
     u32 encodeUs;
 } cb;
+
+// The ARM11's performance counters (ARM DDI 0360F, 3.4.27), on thread 0 while it encodes: cycles and two events at
+// a time, another pair for every image. Interrupts and other threads on that core count, too.
+static const u8 pmuEvents[][2] = {
+    { 0x00, 0x01 }, // instruction cache misses, cycles without an instruction
+    { 0x02, 0x08 }, // cycles waiting for a result, instructions
+    { 0x03, 0x04 }, // small TLB misses: instructions, data
+    { 0x06, 0x07 }, // branches not predicted, mispredicted
+    { 0x0A, 0x0B }, // data cache reads (cache lines), read misses
+    { 0x0C, 0x0D }, // writes, write misses
+    { 0x10, 0x11 }, // main TLB misses, memory requests
+    { 0x12, 0x14 }, // cycles with a full load/store queue, merged writes
+    { 0x05, 0x09 }, // branches, folded ones
+};
+#define NUM_PMU (sizeof(pmuEvents) / sizeof(pmuEvents[0]))
+static struct { u64 cycles, count[2]; u32 images; } pmuSum[NUM_PMU];
+static u32 pmuNext;
+
+static void pmuStart(u32 events) // in the kernel
+{
+    __asm__ volatile("mcr p15, 0, %0, c15, c12, 0" :: "r"(events | 0x707));
+}
+
+static void pmuStop(u32 *v)
+{
+    __asm__ volatile("mrc p15, 0, %0, c15, c12, 1" : "=r"(v[0]));
+    __asm__ volatile("mrc p15, 0, %0, c15, c12, 2" : "=r"(v[1]));
+    __asm__ volatile("mrc p15, 0, %0, c15, c12, 3" : "=r"(v[2]));
+    __asm__ volatile("mcr p15, 0, %0, c15, c12, 0" :: "r"(0x700));
+}
 
 static void benchShare(void)
 {
@@ -85,9 +115,19 @@ static void benchThread(void *arg)
             break;
         if(i == 0)
         {
+            u32 set = pmuNext++ % NUM_PMU, v[3] = { 0, 0, 0 };
+            svcCustomBackdoor(pmuStart, (u32)pmuEvents[set][0] << 20 | (u32)pmuEvents[set][1] << 12);
             u64 t0 = svcGetSystemTick();
             cb.size = cb.codec->encode(cb.work, &cb.frame, cb.quality, cb.key, cb.out, SLOT_BUF_SIZE);
             cb.encodeUs = ticksToUs(svcGetSystemTick() - t0);
+            svcCustomBackdoor(pmuStop, v);
+            if(!cb.key)
+            {
+                pmuSum[set].cycles += v[0];
+                pmuSum[set].count[0] += v[1];
+                pmuSum[set].count[1] += v[2];
+                pmuSum[set].images++;
+            }
         }
         else
             benchShare();
@@ -136,9 +176,11 @@ static bool runCodecBench(Session *s, const u8 *a)
     const Codec *codec = benchCodecs[a[0]];
     bool top = a[1] != 0;
     u32 height = top ? TOP_WIDTH : BOTTOM_WIDTH, frames = (u32)(a[4] | a[5] << 8);
-    char text[400];
+    char text[1000];
 
     memset(&cb, 0, sizeof(cb));
+    memset(pmuSum, 0, sizeof(pmuSum));
+    pmuNext = 0;
     s32 cores[4];
     u32 wanted = 0;
     // Core 3 first: thread 0 also does what the codec cannot split
@@ -261,9 +303,16 @@ static bool runCodecBench(Session *s, const u8 *a)
         }
         u64 elapsed = svcGetSystemTick() - begin;
         u32 during = (u32)((u64)(flipCount[top] - flips) * 10 * SYSCLOCK_ARM11 / (elapsed ? elapsed : 1));
-        snprintf(text, sizeof(text), "frames=%lu failed=%lu ms=%lu encodeBusyPct=%lu gameFps=%lu.%lu",
+        n = snprintf(text, sizeof(text), "frames=%lu failed=%lu ms=%lu encodeBusyPct=%lu gameFps=%lu.%lu",
                  (unsigned long)done, (unsigned long)failed, (unsigned long)(ticksToUs(elapsed) / 1000),
                  (unsigned long)(elapsed ? busy * 100 / elapsed : 0), (unsigned long)during / 10, (unsigned long)during % 10);
+        for(u32 i = 0; i < NUM_PMU; i++) // event:per image; the first one: cycles
+        {
+            u32 images = pmuSum[i].images ? pmuSum[i].images : 1;
+            n += snprintf(text + n, sizeof(text) - (size_t)n, "%sFF:%lu,%02X:%lu,%02X:%lu", i ? "," : " pmu=",
+                          (unsigned long)(pmuSum[i].cycles / images), pmuEvents[i][0], (unsigned long)(pmuSum[i].count[0] / images),
+                          pmuEvents[i][1], (unsigned long)(pmuSum[i].count[1] / images));
+        }
         connected = connected && benchText(s, 2, 0, text);
         stopFlipMonitor();
         cpuBoost(false);
