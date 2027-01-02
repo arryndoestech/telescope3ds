@@ -47,8 +47,8 @@ The settings have a format for each screen:
 
 | Format | |
 |---|---|
-| H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default for the top screen |
-| JPEG+ | larger, but less work for the console; the default for the bottom screen |
+| H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default |
+| JPEG+ | larger, but less work for the console |
 | automatic | only for the top screen: JPEG+, or H.264 while the Wi-Fi is too slow for it |
 
 ## Desktop viewer

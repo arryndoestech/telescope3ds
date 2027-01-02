@@ -94,7 +94,7 @@ const touchDevice = matchMedia("(pointer: coarse)").matches;
 
 // ---------------------------------------------------------------- Settings
 
-const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 2, bottomFps: 30, bottomQuality: 85, bottomCodec: 1,
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 75, topCodec: 2, bottomFps: 30, bottomQuality: 75, bottomCodec: 2,
   screens: 3, layout: "auto", scale: 99, sizes: 1, sharp: false, smooth: true, auto: true, core2: true, status: false, pad: touchDevice };
 // http://.../expert shows these, too (and the format JPEG). Otherwise they are at their defaults, whatever is saved
 const EXPERT = /^\/expert\/?$/.test(location.pathname), EXPERT_ONLY = ["auto", "smooth", "core2", "status"];
@@ -147,11 +147,11 @@ const ROWS = [
   ["scale", "Enlarge", "whole steps: the largest of 1x, 2x, 3x... that fits", "Z", SCALES],
   ["sizes", "Screen sizes", "the rest of the window goes to the other screen", "B", SIZES],
   ["topFps", "Top: frame rate", "lower: sharper on slow Wi-Fi", "R", fpsChoices],
-  ["topQuality", "Top: max. quality", "", "T", [5, 100]],
+  ["topQuality", "Top: max. quality", "lower: more frames in demanding games", "T", [5, 100]],
   ["topCodec", "Top: format", "automatic: JPEG+, on slow Wi-Fi H.264", "", TOP_CODECS],
   ["bottomFps", "Bottom: frame rate", "lower: more room for the top screen", "F", fpsChoices],
   ["bottomQuality", "Bottom: max. quality", "", "G", [5, 100]],
-  ["bottomCodec", "Bottom: format", "JPEG+: more frames on top; H.264: less data", "", BOTTOM_CODECS],
+  ["bottomCodec", "Bottom: format", "H.264: much less data; JPEG+: less work for the console", "", BOTTOM_CODECS],
   ["sharp", "Sharp pixels", "no smoothing when enlarged, best with whole steps"],
   ["Expert"],
   ["auto", "Automatic quality", "lowers the quality on slow Wi-Fi", "Y"],

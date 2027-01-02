@@ -7,7 +7,7 @@
   streaming.py --ip 192.168.1.20       # if it is not found: the address that the app shows
   streaming.py --screens top           # only the top screen
   streaming.py --stacked               # top above bottom, as on the console
-  streaming.py -q 70                   # JPEG quality 70 (default 85)
+  streaming.py -q 70                   # quality 70 (default 75)
   streaming.py -q 70 --bottom-quality 50
   streaming.py --bottom-fps 15         # a map: leaves more room for the top screen
   streaming.py --no-control            # only watch: keyboard, mouse, controllers don't reach the console
@@ -53,9 +53,9 @@ compressed to about 35 KB/s. Old sound hardware that a few
 programs use directly (CSND) is not in it.
 
 Image format, for each screen (--top-codec, --bottom-codec or the settings): h264 (by far the smallest for 3D games
-and moving maps, but more work for the console; the default for the top screen) or jpeg+ (the default for the bottom
-screen). For the top screen also auto: jpeg+, or h264 while the Wi-Fi is too slow for it. The older jpeg is larger
-and more work than jpeg+; the settings only offer it with --expert.
+and moving maps, but more work for the console; the default) or jpeg+ (larger, less work). For the top screen also
+auto: jpeg+, or h264 while the Wi-Fi is too slow for it. The older jpeg is larger and more work than jpeg+; the
+settings only offer it with --expert.
 
 Needs pygame (pygame-ce is recommended), and for h264 also PyAV: pip install av
 """
@@ -1983,17 +1983,17 @@ def main():
     advanced("--udp-port", type=int, default=4958, help="local UDP port for frames")
     advanced("--udp", action="store_true", help="receive frames over UDP instead of TCP (lossy)")
     advanced("--tcp", action="store_true", help="(default) receive frames over TCP")
-    p.add_argument("-q", "--quality", type=int, default=85,
-             help="JPEG quality (default 85; with automatic quality the upper limit)")
+    p.add_argument("-q", "--quality", type=int, default=75,
+             help="image quality (default 75; with automatic quality the upper limit)")
     p.add_argument("--screens", choices=["top", "bottom", "both"], default="both",
                    help="screens to show (default both)")
     p.add_argument("--stacked", action="store_true", help="both screens: top above bottom instead of next to each other")
     p.add_argument("--side-by-side", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old command lines
     p.add_argument("--separate-windows", action="store_true", help="both screens: one window each")
-    p.add_argument("--bottom-quality", type=int, default=0, help="JPEG quality of the bottom screen (default: -q)")
+    p.add_argument("--bottom-quality", type=int, default=0, help="image quality of the bottom screen (default: -q)")
     p.add_argument("--top-codec", choices=CODECS, default="h264",
                    help="image format of the top screen (default h264, without PyAV (pip install av) jpeg+); auto: jpeg+, on slow Wi-Fi h264")
-    p.add_argument("--bottom-codec", choices=CODECS[:3], default="jpeg+", help="image format of the bottom screen (default jpeg+)")
+    p.add_argument("--bottom-codec", choices=CODECS[:3], default="h264", help="image format of the bottom screen (default h264, without PyAV jpeg+)")
     advanced("--chroma-quality", type=int, default=0,
              help="JPEG quality of the color channels, at most (default: as -q); e.g. 65: ~8%% smaller "
                         "frames, slightly less color detail")
