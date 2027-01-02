@@ -30,7 +30,7 @@ typedef struct CodecEnv {
 } CodecEnv;
 
 typedef struct Codec {
-    const char *name;       // e.g. "mpeg1"
+    const char *name;       // e.g. "h264"
     // Bytes of `work` needed (8-byte aligned by the caller), 0: size not supported
     size_t (*workSize)(uint32_t width, uint32_t height, uint32_t cores);
     // false: failed. Everything in `work` is set up here; the next frame is a key frame.
@@ -41,10 +41,6 @@ typedef struct Codec {
     size_t (*encode)(void *work, const CodecFrame *frame, int quality, bool key, uint8_t *out, size_t outCap);
 } Codec;
 
-extern const Codec codecJpeg;                                 // jpegbase.c: what Telescope does today
+extern const Codec codecJpeg;                                 // bench/jpegbase.c: plain JPEG, to compare with
 extern const Codec codecJpegPlus, codecMotionCopy, codecBlockMemory; // jpegplus.c
-extern const Codec codecMpeg1;                                // mpeg1.c
-extern const Codec codecMpeg4;                                // mpeg4.c
 extern const Codec codecH264;                                 // h264.c
-extern const Codec codecVp8;                                  // vp8.c
-extern const Codec codecWebp;                                 // webp.c

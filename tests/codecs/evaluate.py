@@ -1,7 +1,7 @@
 """Builds a codec for the PC (or for ARMv6 under qemu), runs it over raw clips, decodes its stream
 with an independent decoder and prints size and PSNR.
 
-  python3 tests/codecs/evaluate.py mpeg1 --clips DIR [-q 50 70 85] [--frames 120] [--cores 1] [--arm QEMU] [--zig "PY -m ziglang"]
+  python3 tests/codecs/evaluate.py h264 --clips DIR [-q 50 70 85] [--frames 120] [--cores 1] [--arm QEMU] [--zig "PY -m ziglang"]
 
 Clips: DIR/*.bgr, BGR8, 240 x 400 framebuffer orientation. A codec with a format of its own has
 a module dec_<name>.py here with decode(packets, width, height) -> iterable of HxWx3 uint8 RGB arrays."""
@@ -16,19 +16,12 @@ CODECS = {
     "jpegplus": ("codecJpegPlus", ["../codecs/jpegplus.c"], [], None),
     "motioncopy": ("codecMotionCopy", ["../codecs/jpegplus.c"], [], None),
     "blockmemory": ("codecBlockMemory", ["../codecs/jpegplus.c"], [], None),
-    "mpeg1": ("codecMpeg1", ["mpeg1.c"], [], "mpegvideo"),
-    "mpeg4": ("codecMpeg4", ["mpeg4.c"], [], "m4v"),
     "h264": ("codecH264", ["../codecs/h264.c"], [], "h264"),
-    "vp8": ("codecVp8", ["vp8.c"], [], "ivf"),
-    "webp": ("codecWebp", ["webp.c"], [], None),
 }
 
 
 def build(name, zig, arm, out):
     symbol, sources, flags, _ = CODECS[name]
-    extra = os.path.join(BENCH, name + ".flags")  # optional: more sources/flags, relative to module/bench
-    if os.path.exists(extra):
-        flags = flags + open(extra).read().split()
     target = ["-target", "arm-linux-musleabihf", "-mcpu=mpcore", "-static"] if arm else ["-target", "x86_64-linux-musl"]
     if arm:  # devkitARM's gcc for the codec, as on the console (zig does not define __ARM_FEATURE_SIMD32: C fallbacks)
         gcc = os.path.join(os.environ.get("DEVKITARM", "/opt/devkitpro/devkitARM"), "bin/arm-none-eabi-gcc")
@@ -56,11 +49,7 @@ def packets(path):
 
 
 def ffmpeg(pk, fmt, w, h):
-    if fmt == "ivf":
-        body = struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"VP80", w, h, 60, 1, len(pk), 0)
-        body += b"".join(struct.pack("<IQ", len(p), i) + p for i, p in enumerate(pk))
-    else:
-        body = b"".join(pk)
+    body = b"".join(pk)
     with tempfile.NamedTemporaryFile(suffix=".bin") as f:
         f.write(body)
         f.flush()

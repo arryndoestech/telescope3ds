@@ -76,8 +76,7 @@ Run `make`. You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) (de
 
 [GPL version 3](LICENSE) or later. Contains changed code from [Luma3DS](https://github.com/LumaTeam/Luma3DS) (Aurora
 Wright, TuxSH and contributors; input hooks mainly by Stary). The H.264 encoder uses parts of
-[minih264](https://github.com/lieff/minih264) ([CC0](module/codecs/third_party/minih264/LICENSE)). The codecs that are only
-for comparison (`module/bench`) contain code from libwebp and the WebM Project, and tables from FFmpeg. The app follows
+[minih264](https://github.com/lieff/minih264) ([CC0](module/codecs/third_party/minih264/LICENSE)). The app follows
 [3ds-recorder](https://github.com/BolgarMaxym97/3ds-recorder) by BolgarMaxym97
 ([MIT](docs/LICENSE-3ds-recorder.txt)). Inspired by
 [Byebyesky's streaming fork](https://github.com/Byebyesky/Luma3DS-Streaming-Fork).

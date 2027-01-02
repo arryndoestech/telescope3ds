@@ -14,8 +14,7 @@
 #include "codec.h"
 
 static const Codec *const benchCodecs[] = {
-    &codecJpeg, &codecJpegPlus, &codecMotionCopy, &codecMpeg1, &codecMpeg4, &codecH264, &codecVp8, &codecWebp,
-    &codecBlockMemory,
+    &codecJpeg, &codecJpegPlus, &codecMotionCopy, &codecH264, &codecBlockMemory,
 };
 #define NUM_BENCH_CODECS (sizeof(benchCodecs) / sizeof(benchCodecs[0]))
 #define BENCH_STACK 0x8000

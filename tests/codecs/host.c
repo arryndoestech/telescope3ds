@@ -1,7 +1,7 @@
 // Runs one codec over raw frames, as the console would:
 //   host frames.bgr width(240) height quality cores key_interval out.pkt [maxframes]
 // frames.bgr: BGR8, 240 pixels per row, framebuffer orientation. out.pkt: u32 size + packet, repeated.
-// Built for one codec: -DCODEC=codecMpeg1
+// Built for one codec: -DCODEC=codecH264
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

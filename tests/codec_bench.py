@@ -2,7 +2,7 @@
 
 Needs the module built with `make CODEC_BENCH=1`. Start a game, go to a scene that keeps moving, then:
   python3 tests/codec_bench.py --ip 192.168.1.20 --out results-mygame
-  python3 tests/codec_bench.py --ip ... --codecs jpeg mpeg1 --cores 3 2,3 0,2,3 -q 50 70 85
+  python3 tests/codec_bench.py --ip ... --codecs jpeg h264 --cores 3 2,3 0,2,3 -q 50 70 85
 
 The codecs take turns (--rounds), so that they see about the same scenes. Encoding threads have the
 lowest priority: on cores 0 and 2 they only use the time that the game leaves."""
@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "codecs")]
 from evaluate import CODECS, ffmpeg  # noqa: E402
 
-NAMES = ["jpeg", "jpegplus", "motioncopy", "mpeg1", "mpeg4", "h264", "vp8", "webp", "blockmemory"]  # order of bench.inc.h
+NAMES = ["jpeg", "jpegplus", "motioncopy", "h264", "blockmemory"]  # order of bench.inc.h
 FRAME = struct.Struct("<9I")
 Frame = collections.namedtuple("Frame", "image gap capture_us encode_us format stride height size source_size key data source")
 
