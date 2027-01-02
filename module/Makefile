@@ -162,12 +162,21 @@ $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 
+# Name of this build, shown by the viewers: the version from git and a fingerprint of the sources
+# (without changes since a tag: v1.2.0+1a2b3c). The file only changes when the name does
+BUILD_ID	:=	$(shell cd $(TOPDIR)/.. && echo "$$(git describe --tags --always 2>/dev/null | sed 's/-g[0-9a-f]*$$//')+$$(find module/source module/codecs module/include module/Makefile module/telescope3ds.rsf web/index.html -type f 2>/dev/null | LC_ALL=C sort | xargs cat | sha1sum | cut -c1-6)")
+streamer.o	:	version.h
+version.h	:	FORCE
+	@echo '#define BUILD_ID "$(BUILD_ID)"' | cmp -s - $@ || echo '#define BUILD_ID "$(BUILD_ID)"' > $@
+.PHONY:	FORCE
+FORCE:
+
 # The web viewer, compressed, as an array
 web.o	:	page.h
 
-page.h	:	$(TOPDIR)/../web/index.html
+page.h	:	$(TOPDIR)/../web/index.html version.h
 	@echo $(notdir $<)
-	@(echo 'static const u8 webPage[] = {'; gzip -9nc $< | od -An -v -tu1 | sed 's/  */,/g; s/^,//; s/$$/,/'; echo '};') > $@
+	@(echo 'static const u8 webPage[] = {'; sed 's/@BUILD@/$(BUILD_ID)/' $< | gzip -9nc | od -An -v -tu1 | sed 's/  */,/g; s/^,//; s/$$/,/'; echo '};') > $@
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

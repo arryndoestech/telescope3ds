@@ -94,7 +94,7 @@ const touchDevice = matchMedia("(pointer: coarse)").matches;
 
 // ---------------------------------------------------------------- Settings
 
-const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 1, bottomFps: 30, bottomQuality: 85, bottomCodec: 2,
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 3, bottomFps: 30, bottomQuality: 85, bottomCodec: 2,
   screens: 3, layout: "auto", sizes: 1, sharp: false, smooth: true, auto: true, status: false, pad: touchDevice };
 // Which key (by its place on the keyboard) and which button of a controller is what on the console
 const KEYS = { A: "KeyL", B: "KeyK", X: "KeyI", Y: "KeyJ", L: "KeyQ", R: "KeyE", ZL: "Digit1", ZR: "Digit3", START: "Enter", SELECT: "Backspace", HOME: "Home",
@@ -120,7 +120,9 @@ const FPS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
 const fpsChoices = FPS.map(f => [f, f < 60 ? f + " fps" : "no limit"]);
 // As in the protocol (0x38)
 const CODECS = [[0, "JPEG"], [1, "JPEG+"], [2, "H.264"]];
-const CODEC_HINT = "JPEG+: fast, smaller. H.264: smallest, more work for the console";
+const BUILD = "@BUILD@".replace(/^@.*/, "not from a console"); // filled in by module/Makefile
+const TOP_CODECS = [[3, "automatic"], ...CODECS]; // JPEG+, on slow Wi-Fi H.264: the console decides
+const CODEC_HINT = "automatic: JPEG+, on slow Wi-Fi H.264";
 // The size of the bottom screen, compared to the top screen
 const SIZES = [[1, "same"], [0.75, "bottom 3/4"], [0.5, "bottom 1/2"], [0.33, "bottom 1/3"], [3, "top 1/3"], [2, "top 1/2"], [1.33, "top 3/4"]];
 const ROWS = [
@@ -137,7 +139,7 @@ const ROWS = [
   ["sizes", "Screen sizes", "the rest of the window goes to the other screen", "B", SIZES],
   ["topFps", "Top: frame rate", "lower: sharper on slow Wi-Fi", "R", fpsChoices],
   ["topQuality", "Top: max. quality", "", "T", [5, 100]],
-  ["topCodec", "Top: format", CODEC_HINT, "", CODECS],
+  ["topCodec", "Top: format", CODEC_HINT, "", TOP_CODECS],
   ["bottomFps", "Bottom: frame rate", "lower: more room for the top screen", "F", fpsChoices],
   ["bottomQuality", "Bottom: max. quality", "", "G", [5, 100]],
   ["bottomCodec", "Bottom: format", "H.264 is best for moving maps", "", CODECS],
@@ -1016,7 +1018,7 @@ class Screen {
 }
 const screens = [new Screen(view.bottom, 320), new Screen(view.top, 400)]; // as in the protocol: 0 bottom, 1 top
 
-const stats = { frames: [0, 0], bytes: 0, quality: [0, 0], since: performance.now() };
+const stats = { frames: [0, 0], bytes: 0, quality: [0, 0], codec: [0, 0], since: performance.now() };
 let queue = Promise.resolve(), queued = 0;
 
 function frame(type, d) { // d: the whole message
@@ -1027,6 +1029,7 @@ function frame(type, d) { // d: the whole message
   stats.frames[s] += f.rows * 16 / screen.width;
   stats.bytes += d.length;
   stats.quality[s] = d[3];
+  stats.codec[s] = f.codec || 0;
   // Too slow to decode all: drop what waits, and go on with whole images
   if (queued > 24) { if (!screens[0].skipping && !screens[1].skipping) send(0x2A); screens[0].skipping = screens[1].skipping = true; }
   if (screen.skipping) { if (f.codec ? !f.key : f.delta || f.part && f.first || queued > 4) return; screen.skipping = false; }
@@ -1057,9 +1060,9 @@ function tick(now) {
 
 setInterval(() => {
   const now = performance.now(), t = (now - stats.since) / 1000;
-  const rate = s => `${(stats.frames[s] / t).toFixed(0)} fps q${stats.quality[s]}`;
+  const rate = s => `${(stats.frames[s] / t).toFixed(0)} fps ${CODECS[stats.codec[s]]?.[1]} q${stats.quality[s]}`;
   if (set.status) $("status").textContent = (set.screens & 1 ? `top ${rate(1)}   ` : "") + (set.screens & 2 ? `bottom ${rate(0)}   ` : "")
-    + `${(stats.bytes / t / 1e6).toFixed(2)} MB/s` + (set.sound && player.playing ? `   sound ${(player.buffered() * 1000).toFixed(0)} ms` : "");
+    + `${(stats.bytes / t / 1e6).toFixed(2)} MB/s` + (set.sound && player.playing ? `   sound ${(player.buffered() * 1000).toFixed(0)} ms` : "") + `   ${BUILD}`;
   Object.assign(stats, { frames: [0, 0], bytes: 0, since: now });
   if (document.hidden) for (const s of screens) { while (s.waiting.length > 1) s.spare.push(s.waiting.shift().image); }
 }, 1000);

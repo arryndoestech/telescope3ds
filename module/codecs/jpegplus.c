@@ -70,7 +70,7 @@
 
 #define MCUX        15
 #define MAX_MCUS    (MCUX * 25)
-#define MAX_JOBS    6
+#define MAX_JOBS    13
 #define MAX_LEN     14      // longest Huffman code: with the value's bits at most 24
 #define PKT_HEADER  8
 #define MCU_ROOM    1600    // worst case of a 4:2:0 block (6 * 64 * 24 bits), more than any real one
@@ -128,6 +128,25 @@ typedef struct Huff {
     bool sentDht, sentDqt;
 } Huff;
 
+#if defined(__ARM_FEATURE_SIMD32) && defined(__ARM_FEATURE_DSP)
+static inline uint32_t uadd16(uint32_t a, uint32_t b) { return (uint32_t)__uadd16((uint16x2_t)a, (uint16x2_t)b); }
+static inline uint32_t uqsub16(uint32_t a, uint32_t b) { return (uint32_t)__uqsub16((uint16x2_t)a, (uint16x2_t)b); }
+#else
+static inline uint32_t uadd16(uint32_t a, uint32_t b) { return ((a + b) & 0xFFFF) | ((a & 0xFFFF0000u) + (b & 0xFFFF0000u)); }
+static inline uint32_t uqsub16(uint32_t a, uint32_t b)
+{
+    uint32_t lo = (a & 0xFFFF) > (b & 0xFFFF) ? (a & 0xFFFF) - (b & 0xFFFF) : 0;
+    return lo | ((a >> 16) > (b >> 16) ? (a >> 16) - (b >> 16) : 0) << 16;
+}
+#endif
+
+// The quantizer's tables in the order of the transform's results (zigzagT)
+typedef struct Quant {
+    const uint32_t *qmul;
+    int16_t limit[64] __attribute__((aligned(4))); // the largest coefficient that becomes 0
+    uint8_t zigzag[64];
+} Quant;
+
 typedef struct Job {
     uint32_t count[2][16 + 256];
     uint8_t *out, *end, *p;
@@ -135,7 +154,8 @@ typedef struct Job {
 } Job;
 
 typedef struct Plus {
-    JpegEncoder enc[2];         // [table set]
+    JpegEncoder enc[2];
+    Quant quant[2][2];      // [table set][brightness, color]
     Huff huff[2];
     Job job[MAX_JOBS];
     const CodecEnv *env;
@@ -439,33 +459,52 @@ static inline void putDc(Bits *w, int diff, const uint32_t *dc, uint32_t *count)
     put(w, e >> 8 << n | bits, (int)(e & 0xFF) + n);
 }
 
-// The quantizer of jpeg.c with a dead zone (AC)
-static __attribute__((noinline)) void quantDead(const int16_t *__restrict blk, const uint32_t *__restrict qmul,
-                                                int16_t *__restrict q, uint32_t *maskHiOut, uint32_t *maskLoOut)
+// Quantizer with a dead zone (AC only). Most results are 0: two coefficients at a time are compared with
+// the largest values that give 0 (limit), and only the others are calculated. q is only written there.
+static __attribute__((noinline)) void quantDead(const int16_t *__restrict blk, const Quant *__restrict t,
+                                                int16_t *__restrict q, uint32_t *__restrict mask)
 {
-    uint32_t maskHi = 0, maskLo = 0;
-#define QUANT(v, k) ((v) * (int32_t)qmul[k] + (int32_t)((uint32_t)JPP_ROUND ^ ((uint32_t)((v) >> 31) >> 16))) >> QMUL_BITS
-#pragma GCC unroll 16
-    for(int k = 0; k < 64; k += 4)
+    const u32a *v = (const u32a *)blk, *limit = (const u32a *)t->limit;
+    uint32_t hi = 0, lo = 0;
+    for(uint32_t i = 0; i < 32; i += 2)
     {
-        int32_t v0 = blk[zigzagT[k]], v1 = blk[zigzagT[k + 1]];
-        int32_t v2 = blk[zigzagT[k + 2]], v3 = blk[zigzagT[k + 3]];
-        int32_t m0 = QUANT(v0, k);
-        int32_t m1 = QUANT(v1, k + 1);
-        int32_t m2 = QUANT(v2, k + 2);
-        int32_t m3 = QUANT(v3, k + 3);
-        q[k] = (int16_t)m0;
-        q[k + 1] = (int16_t)m1;
-        q[k + 2] = (int16_t)m2;
-        q[k + 3] = (int16_t)m3;
-        uint32_t bits = (m0 != 0 ? 8u : 0u) | (m1 != 0 ? 4u : 0u) | (m2 != 0 ? 2u : 0u) | (m3 != 0 ? 1u : 0u);
-        if(k < 32)
-            maskHi |= bits << (28 - k);
-        else
-            maskLo |= bits << (60 - k);
+        uint32_t v0 = v[i], v1 = v[i + 1], l0 = limit[i], l1 = limit[i + 1];
+        // v + limit is in 0 .. 2 * limit if |v| <= limit
+        uint32_t r0 = uqsub16(uadd16(v0, l0), l0 << 1), r1 = uqsub16(uadd16(v1, l1), l1 << 1);
+        if(__builtin_expect((r0 | r1) == 0, 1))
+            continue;
+#define LEVEL(r, at, value) \
+        if(r) \
+        { \
+            int32_t x = (value), k = t->zigzag[at]; \
+            int32_t m = (x * (int32_t)t->qmul[k] + (int32_t)((uint32_t)JPP_ROUND ^ ((uint32_t)(x >> 31) >> 16))) >> QMUL_BITS; \
+            q[k] = (int16_t)m; \
+            uint32_t bit = (uint32_t)(m != 0) << (~k & 31); \
+            if(k < 32) \
+                hi |= bit; \
+            else \
+                lo |= bit; \
+        }
+        LEVEL(r0 & 0xFFFF, 2 * i, (int16_t)v0)
+        LEVEL(r0 >> 16, 2 * i + 1, (int32_t)v0 >> 16)
+        LEVEL(r1 & 0xFFFF, 2 * i + 2, (int16_t)v1)
+        LEVEL(r1 >> 16, 2 * i + 3, (int32_t)v1 >> 16)
+#undef LEVEL
     }
-    *maskHiOut = maskHi;
-    *maskLoOut = maskLo;
+    mask[0] = hi;
+    mask[1] = lo;
+}
+
+static void setQuant(Quant *t, const uint32_t *qmul)
+{
+    t->qmul = qmul;
+    for(int k = 0; k < 64; k++)
+    {
+        uint32_t least = qmul[k] == 0 ? 16384 : (65536 - JPP_ROUND + qmul[k] - 1) / qmul[k]; // that gives not 0
+        t->limit[zigzagT[k]] = (int16_t)(least > 16384 ? 16383 : least - 1);
+        t->zigzag[zigzagT[k]] = (uint8_t)k;
+    }
+    t->limit[0] = 16383; // DC: not here
 }
 
 static inline bool flatBlock(const int16_t *blk)
@@ -480,11 +519,11 @@ static inline bool flatBlock(const int16_t *blk)
     return true;
 }
 
-static __attribute__((noinline)) void codeBlock(Scan *s, int16_t *blk, const uint32_t *qmul, int comp,
+static __attribute__((noinline)) void codeBlock(Scan *s, int16_t *blk, const Quant *quant, int comp,
                                                 const Huff *h, Job *job)
 {
     int c = comp != 0;
-    const uint32_t *ac = h->ac[c];
+    const uint32_t *ac = h->ac[c], *qmul = quant->qmul;
     uint32_t *count = job->count[c];
     Bits w = s->w;
     if(flatBlock(blk))
@@ -500,7 +539,7 @@ static __attribute__((noinline)) void codeBlock(Scan *s, int16_t *blk, const uin
     int16_t q[64];
     uint32_t mask[2];
     fdctFast(blk);
-    quantDead(blk, qmul, q, &mask[0], &mask[1]);
+    quantDead(blk, quant, q, mask);
     int dc = (blk[0] * (int32_t)qmul[0] + (1 << (QMUL_BITS - 1))) >> QMUL_BITS;
     putDc(&w, dc - s->dc[comp], h->dc[c], count);
     s->dc[comp] = dc;
@@ -567,7 +606,7 @@ static inline __attribute__((always_inline)) bool scanPlace(Plus *s, Job *job, S
                                                             uint32_t format)
 {
     const CodecFrame *f = s->f;
-    const JpegEncoder *enc = &s->enc[0];
+    const Quant *quant = s->quant[0];
     const Huff *h = &s->huff[0];
     for(uint32_t i = row0 * MCUX; i < row1 * MCUX; i++)
     {
@@ -585,11 +624,11 @@ static inline __attribute__((always_inline)) bool scanPlace(Plus *s, Job *job, S
         convertMcuFast(y, cb, cr, f->fb, format, f->stride, i % MCUX * 16, i / MCUX * 16, &v);
         for(int b = 0; b < 4; b++)
             if(cls == C_CODE)
-                codeBlock(st, y[b], enc->qmulY, 0, h, job);
+                codeBlock(st, y[b], &quant[0], 0, h, job);
             else
                 codeEmpty(st, 0, h, job);
-        codeBlock(st, cb, enc->qmulC, 1, h, job);
-        codeBlock(st, cr, enc->qmulC, 2, h, job);
+        codeBlock(st, cb, &quant[1], 1, h, job);
+        codeBlock(st, cr, &quant[1], 2, h, job);
     }
     return true;
 }
@@ -599,7 +638,7 @@ static inline __attribute__((always_inline)) bool scanPacked(Plus *s, Job *job, 
                                                              uint32_t format)
 {
     const CodecFrame *f = s->f;
-    const JpegEncoder *enc = &s->enc[1];
+    const Quant *quant = s->quant[1];
     const Huff *h = &s->huff[1];
     for(uint32_t half = row0 * 2; half < row1 * 2; half++)
         for(uint32_t i = half / 2 * MCUX; i < (half / 2 + 1) * MCUX; i++)
@@ -618,9 +657,9 @@ static inline __attribute__((always_inline)) bool scanPacked(Plus *s, Job *job, 
             convertHalf444(y, cb, cr, f->fb, format, f->stride, at % MCUX * 16, at / MCUX * 16 + (half & 1) * 8);
             for(int b = 0; b < 2; b++)
             {
-                codeBlock(st, y[b], enc->qmulY, 0, h, job);
-                codeBlock(st, cb[b], enc->qmulC, 1, h, job);
-                codeBlock(st, cr[b], enc->qmulC, 2, h, job);
+                codeBlock(st, y[b], &quant[0], 0, h, job);
+                codeBlock(st, cb[b], &quant[1], 1, h, job);
+                codeBlock(st, cr[b], &quant[1], 2, h, job);
             }
         }
     return true;
@@ -1238,10 +1277,11 @@ static void classifyMotion(Plus *s, bool key)
 
 // ---------------------------------------------------------------------------
 
+#define HASH_ROWS 4
 static void hashJob(void *arg, uint32_t index)
 {
     Plus *s = arg;
-    uint32_t total = s->height / 16, step = (total + s->env->cores - 1) / s->env->cores;
+    uint32_t total = s->height / 16, step = HASH_ROWS;
     uint32_t row = index * step, end = row + step < total ? row + step : total;
     if(row < end)
         jpegMcuHashes(s->f->fb + row * 16 * s->f->stride, s->f->format, s->f->stride, 240, (end - row) * 16,
@@ -1276,6 +1316,11 @@ static void setQuality(Plus *s, int quality)
         e->dqtC[k] = (uint8_t)q;
         e->qmulC[k] = q == 255 && (u > 3 || v > 3) ? 0
                                                    : (uint32_t)((double)(1u << QMUL_BITS) / (q * aanScale[v] * aanScale[u] * 8.0) + 0.5);
+    }
+    for(int i = 0; i < 2; i++)
+    {
+        setQuant(&s->quant[i][0], s->enc[i].qmulY);
+        setQuant(&s->quant[i][1], s->enc[i].qmulC);
     }
     s->huff[0].sentDqt = s->huff[1].sentDqt = false;
 }
@@ -1348,7 +1393,7 @@ static size_t encode(void *work, const CodecFrame *f, int quality, bool key, uin
     else
     {
         if(s->env->cores > 1)
-            s->env->run(s->env->user, hashJob, s, s->env->cores);
+            s->env->run(s->env->user, hashJob, s, (f->height / 16 + HASH_ROWS - 1) / HASH_ROWS);
         else
             jpegMcuHashes(f->fb, f->format, f->stride, 240, f->height, s->hash[s->cur]);
         classifyChanges(s);
@@ -1439,7 +1484,9 @@ static size_t encode(void *work, const CodecFrame *f, int quality, bool key, uin
         s->sliceRows = s->rows;
         if(s->env->cores > 1 && s->rows > 2)
         {
-            uint32_t want = s->env->cores * 2 > MAX_JOBS ? MAX_JOBS : s->env->cores * 2;
+            // Small parts (each costs about 10 bytes): a helper that loses its core to the game holds
+            // up less, and the cores finish at the same time
+            uint32_t want = s->env->cores * 4 > MAX_JOBS ? MAX_JOBS : s->env->cores * 4;
             s->sliceRows = (s->rows + want - 1) / want;
             slices = (s->rows + s->sliceRows - 1) / s->sliceRows;
             restart = slices > 1 ? s->sliceRows * MCUX * (s->set ? 4 : 1) : 0;

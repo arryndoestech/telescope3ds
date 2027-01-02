@@ -44,11 +44,10 @@ The settings have a format for each screen:
 
 | Format | |
 |---|---|
+| automatic | only for the top screen, the default: JPEG+, or H.264 while the Wi-Fi is too slow for it |
 | JPEG | the oldest format, works everywhere |
-| JPEG+ | smaller images and less work for the console; the default for the top screen |
+| JPEG+ | smaller images and less work for the console |
 | H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default for the bottom screen |
-
-If your Wi-Fi is slow, try H.264 for the top screen, too.
 
 ## Desktop viewer
 

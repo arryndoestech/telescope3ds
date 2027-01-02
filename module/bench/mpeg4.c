@@ -446,7 +446,6 @@ static void idctDc(int dc, uint8_t *dst, uint32_t stride, bool add)
 // one loop too large for the registers; in small loops this takes less than half the time.
 
 #if defined(__ARM_FEATURE_SIMD32) && defined(__ARM_FEATURE_DSP)
-INLINE int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return __smlabt((int32_t)a, (int32_t)b, c); }
 // lo[15:0] | (hi << 1)[31:16]
 INLINE uint32_t pkhbt1(uint32_t lo, uint32_t hi)
 {
@@ -455,7 +454,6 @@ INLINE uint32_t pkhbt1(uint32_t lo, uint32_t hi)
     return r;
 }
 #else
-INLINE int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * hi16(b) + c; }
 INLINE uint32_t pkhbt1(uint32_t lo, uint32_t hi) { return (lo & 0xFFFF) | ((hi << 1) & 0xFFFF0000u); }
 #endif
 

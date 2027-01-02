@@ -21,8 +21,8 @@
         DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
         OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-    Changes for Telescope3DS: everything else removed; h264e_vlc_encode takes a flag for blocks
-    without coefficients; names of word accesses (they alias bytes).
+    Changes for Telescope3DS: everything else removed; h264e_vlc_encode takes a mask of the
+    coefficients that are not 0; names of word accesses (they alias bytes).
 */
 #pragma once
 #include <assert.h>
@@ -350,7 +350,7 @@ ADJUSTABLE uint16_t g_lambda_i16_q4[] = {
 #define L3 edge[-5]
 #define SUM_DIF(a, b) { int t = a + b; b = a - b; a = t; }
 
-static void h264e_bs_put_bits(bs_t *bs, unsigned n, unsigned val)
+static __attribute__((noinline)) void h264e_bs_put_bits(bs_t *bs, unsigned n, unsigned val)
 {
     assert(!(val >> n));
     bs->shift -= n;
@@ -400,7 +400,7 @@ static unsigned h264e_bs_byte_align(bs_t *bs)
 *   [7..14] => 0001xxx
 *
 */
-static void h264e_bs_put_golomb(bs_t *bs, unsigned val)
+static __attribute__((noinline)) void h264e_bs_put_golomb(bs_t *bs, unsigned val)
 {
     int size = 32 - __builtin_clz(val + 1);
     h264e_bs_put_bits(bs, 2*size - 1, val + 1);
@@ -432,76 +432,45 @@ static void h264e_bs_init_bits(bs_t *bs, void *data)
     bs->cache = 0;
 }
 
-static void h264e_vlc_encode(bs_t *bs, int16_t *quant, int maxNumCoeff, uint8_t *nz_ctx, int nonzero)
+// Bits of the coefficients in coding order (the blocks are transposed), and the other way round
+static const uint8_t h264e_g_scan[16] = { 0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15 };
+static const uint16_t h264e_g_scan_bit[16] =
+{
+    1 << 0, 1 << 2, 1 << 3, 1 << 9, 1 << 1, 1 << 4, 1 << 8, 1 << 10,
+    1 << 5, 1 << 7, 1 << 11, 1 << 14, 1 << 6, 1 << 12, 1 << 13, 1 << 15
+};
+
+// mask: coefficients that are not 0, bit = position in coding order (of chroma DC: index)
+static __attribute__((noinline)) void h264e_vlc_encode(bs_t *bs, const int16_t *quant, int maxNumCoeff, uint8_t *nz_ctx, unsigned mask)
 {
     int nnz_context, nlevels, nnz; // nnz = nlevels + trailing_ones
     int trailing_ones = 0;
     int trailing_ones_sign = 0;
-    uint8_t runs[16];
+    uint8_t runs[18];
     uint8_t *prun = runs;
-    int16_t *levels;
-    int cloop = maxNumCoeff;
+    int16_t zzquant[16];
+    int16_t *levels = zzquant + 16;
+    const int16_t *end;
+    int cloop;
     BS_OPEN(bs)
 
-    int16_t zzquant[16];
-    levels = zzquant + ((maxNumCoeff == 4) ? 4 : 16);
-    if (!nonzero)
+    static const uint8_t scan4[4] = { 0, 1, 2, 3 };
+    const uint8_t *scan = maxNumCoeff == 4 ? scan4 : h264e_g_scan;
+    const int skip = maxNumCoeff != 15; // else the DC coefficient is coded elsewhere
+    for (; mask; )
     {
-        // nothing to collect
-    } else if (maxNumCoeff != 4)
-    {
-        int v;
-        if (maxNumCoeff == 16)
-        {
-            v = quant[15]*2; if (v) *--levels = (int16_t)v, *prun++ = 16;
-            v = quant[11]*2; if (v) *--levels = (int16_t)v, *prun++ = 15;
-            v = quant[14]*2; if (v) *--levels = (int16_t)v, *prun++ = 14;
-            v = quant[13]*2; if (v) *--levels = (int16_t)v, *prun++ = 13;
-            v = quant[10]*2; if (v) *--levels = (int16_t)v, *prun++ = 12;
-            v = quant[ 7]*2; if (v) *--levels = (int16_t)v, *prun++ = 11;
-            v = quant[ 3]*2; if (v) *--levels = (int16_t)v, *prun++ = 10;
-            v = quant[ 6]*2; if (v) *--levels = (int16_t)v, *prun++ =  9;
-            v = quant[ 9]*2; if (v) *--levels = (int16_t)v, *prun++ =  8;
-            v = quant[12]*2; if (v) *--levels = (int16_t)v, *prun++ =  7;
-            v = quant[ 8]*2; if (v) *--levels = (int16_t)v, *prun++ =  6;
-            v = quant[ 5]*2; if (v) *--levels = (int16_t)v, *prun++ =  5;
-            v = quant[ 2]*2; if (v) *--levels = (int16_t)v, *prun++ =  4;
-            v = quant[ 1]*2; if (v) *--levels = (int16_t)v, *prun++ =  3;
-            v = quant[ 4]*2; if (v) *--levels = (int16_t)v, *prun++ =  2;
-            v = quant[ 0]*2; if (v) *--levels = (int16_t)v, *prun++ =  1;
-        } else
-        {
-            v = quant[15]*2; if (v) *--levels = (int16_t)v, *prun++ = 15;
-            v = quant[11]*2; if (v) *--levels = (int16_t)v, *prun++ = 14;
-            v = quant[14]*2; if (v) *--levels = (int16_t)v, *prun++ = 13;
-            v = quant[13]*2; if (v) *--levels = (int16_t)v, *prun++ = 12;
-            v = quant[10]*2; if (v) *--levels = (int16_t)v, *prun++ = 11;
-            v = quant[ 7]*2; if (v) *--levels = (int16_t)v, *prun++ = 10;
-            v = quant[ 3]*2; if (v) *--levels = (int16_t)v, *prun++ =  9;
-            v = quant[ 6]*2; if (v) *--levels = (int16_t)v, *prun++ =  8;
-            v = quant[ 9]*2; if (v) *--levels = (int16_t)v, *prun++ =  7;
-            v = quant[12]*2; if (v) *--levels = (int16_t)v, *prun++ =  6;
-            v = quant[ 8]*2; if (v) *--levels = (int16_t)v, *prun++ =  5;
-            v = quant[ 5]*2; if (v) *--levels = (int16_t)v, *prun++ =  4;
-            v = quant[ 2]*2; if (v) *--levels = (int16_t)v, *prun++ =  3;
-            v = quant[ 1]*2; if (v) *--levels = (int16_t)v, *prun++ =  2;
-            v = quant[ 4]*2; if (v) *--levels = (int16_t)v, *prun++ =  1;
-        }
-    } else
-    {
-        int v;
-        v = quant[ 3]*2; if (v) *--levels = (int16_t)v, *prun++ = 4;
-        v = quant[ 2]*2; if (v) *--levels = (int16_t)v, *prun++ = 3;
-        v = quant[ 1]*2; if (v) *--levels = (int16_t)v, *prun++ = 2;
-        v = quant[ 0]*2; if (v) *--levels = (int16_t)v, *prun++ = 1;
+        int i = 31 - __builtin_clz(mask);
+        mask &= ~(1u << i);
+        *--levels = (int16_t)(quant[scan[i]]*2);
+        *prun++ = (uint8_t)(i + skip);
     }
-    quant = zzquant + ((maxNumCoeff == 4) ? 4 : 16);
-    nnz = (int)(quant - levels);
+    end = zzquant + 16;
+    nnz = (int)(end - levels);
 
     if (nnz)
     {
         cloop = MIN(3, nnz);
-        levels = quant - 1;
+        levels = (int16_t *)end - 1;
         do
         {
             if ((unsigned)(*levels + 2) > 4u)

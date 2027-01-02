@@ -88,7 +88,6 @@ static inline uint32_t uqadd8(uint32_t a, uint32_t b) { return __uqadd8(a, b); }
 static inline uint32_t uqsub8(uint32_t a, uint32_t b) { return __uqsub8(a, b); }
 static inline uint32_t bswap(uint32_t a) { return __rev(a); }
 static inline uint32_t uqsub16(uint32_t a, uint32_t b) { return (uint32_t)__uqsub16((uint16x2_t)a, (uint16x2_t)b); }
-static inline int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return __smlabt((int32_t)a, (int32_t)b, c); }
 static inline int32_t smlsd(uint32_t a, uint32_t b, int32_t c) { return __smlsd((int16x2_t)a, (int16x2_t)b, c); }
 static inline int32_t smuad(uint32_t a, uint32_t b) { return __smuad((int16x2_t)a, (int16x2_t)b); }
 static inline int32_t smusd(uint32_t a, uint32_t b) { return __smusd((int16x2_t)a, (int16x2_t)b); }
@@ -126,7 +125,6 @@ static inline uint32_t uqsub16(uint32_t a, uint32_t b)
     uint32_t l = (a & 0xFFFF) > (b & 0xFFFF) ? (a & 0xFFFF) - (b & 0xFFFF) : 0, h = a >> 16 > b >> 16 ? (a >> 16) - (b >> 16) : 0;
     return l | h << 16;
 }
-static inline int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * hi16(b) + c; }
 static inline int32_t smlsd(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * lo16(b) - hi16(a) * hi16(b) + c; }
 static inline int32_t smuad(uint32_t a, uint32_t b) { return lo16(a) * lo16(b) + hi16(a) * hi16(b); }
 static inline int32_t smusd(uint32_t a, uint32_t b) { return lo16(a) * lo16(b) - hi16(a) * hi16(b); }

@@ -32,11 +32,24 @@ static inline uint32_t sadd16(uint32_t a, uint32_t b) { return (uint32_t)__sadd1
 static inline uint32_t ssub16(uint32_t a, uint32_t b) { return (uint32_t)__ssub16((int16x2_t)a, (int16x2_t)b); }
 static inline uint32_t uhadd8(uint32_t a, uint32_t b) { return __uhadd8(a, b); }
 static inline uint32_t uxtb16(uint32_t a) { return __uxtb16(a); }
-static inline uint32_t uxtb16r8(uint32_t a) { return __uxtb16(__ror(a, 8)); }
+static inline uint32_t uxtb16r8(uint32_t a) // the compiler makes two instructions of __uxtb16(__ror(a, 8))
+{
+    uint32_t r;
+    __asm__("uxtb16 %0, %1, ror #8" : "=r"(r) : "r"(a));
+    return r;
+}
 static inline uint32_t rotr(uint32_t a, uint32_t n) { return __ror(a, n); }
 static inline int32_t smlad(uint32_t a, uint32_t b, int32_t c) { return __smlad((int16x2_t)a, (int16x2_t)b, c); }
 static inline int32_t smlabb(uint32_t a, uint32_t b, int32_t c) { return __smlabb((int32_t)a, (int32_t)b, c); }
 static inline int32_t smlatb(uint32_t a, uint32_t b, int32_t c) { return __smlatb((int32_t)a, (int32_t)b, c); }
+static inline int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return __smlabt((int32_t)a, (int32_t)b, c); }
+static inline int32_t smlatt(uint32_t a, uint32_t b, int32_t c) { return __smlatt((int32_t)a, (int32_t)b, c); }
+static inline uint32_t pkhtbAsr11(uint32_t hi, int32_t lo)
+{
+    uint32_t r;
+    __asm__("pkhtb %0, %1, %2, asr #11" : "=r"(r) : "r"(hi), "r"(lo));
+    return r;
+}
 
 static inline int32_t smulwb(int32_t a, uint32_t b)
 {
@@ -88,6 +101,9 @@ static inline uint32_t uxtb16r8(uint32_t a) { return rotr(a, 8) & 0x00FF00FF; }
 static inline int32_t smlad(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * lo16(b) + hi16(a) * hi16(b) + c; }
 static inline int32_t smlabb(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * lo16(b) + c; }
 static inline int32_t smlatb(uint32_t a, uint32_t b, int32_t c) { return hi16(a) * lo16(b) + c; }
+static inline int32_t smlabt(uint32_t a, uint32_t b, int32_t c) { return lo16(a) * hi16(b) + c; }
+static inline int32_t smlatt(uint32_t a, uint32_t b, int32_t c) { return hi16(a) * hi16(b) + c; }
+static inline uint32_t pkhtbAsr11(uint32_t hi, int32_t lo) { return (hi & 0xFFFF0000) | ((uint32_t)(lo >> 11) & 0xFFFF); }
 static inline int32_t smulwb(int32_t a, uint32_t b) { return (int32_t)(((int64_t)a * lo16(b)) >> 16); }
 static inline int32_t smulwt(int32_t a, uint32_t b) { return (int32_t)(((int64_t)a * hi16(b)) >> 16); }
 static inline uint32_t pkhbt(uint32_t lo, uint32_t hi) { return (lo & 0xFFFF) | (hi << 16); }
@@ -776,69 +792,61 @@ static inline __attribute__((always_inline)) void convertMcuRgba8(int16_t yBlk[4
     *hash = h;
 }
 
-// The 16-bit formats, two pixels at a time; the same results as convertMcuScalar16
-
-// Two pixels -> 8 bits per color, the first pixel in the low half
-static inline __attribute__((always_inline)) void unpack16(uint32_t v, uint32_t format, uint32_t *r, uint32_t *g, uint32_t *b)
-{
-    if(format == JPEG_FMT_RGBA4)
-    {
-        *r = ((v >> 8) & 0x00F000F0) | ((v >> 12) & 0x000F000F);
-        *g = ((v >> 4) & 0x00F000F0) | ((v >> 8) & 0x000F000F);
-        *b = (v & 0x00F000F0) | ((v >> 4) & 0x000F000F);
-        return;
-    }
-    *r = ((v >> 8) & 0x00F800F8) | ((v >> 13) & 0x00070007);
-    if(format == JPEG_FMT_RGB565)
-    {
-        *g = ((v >> 3) & 0x00FC00FC) | ((v >> 9) & 0x00030003);
-        *b = ((v << 3) & 0x00F800F8) | ((v >> 2) & 0x00070007);
-    }
-    else // RGB5A1
-    {
-        *g = ((v >> 3) & 0x00F800F8) | ((v >> 8) & 0x00070007);
-        *b = ((v << 2) & 0x00F800F8) | ((v >> 3) & 0x00070007);
-    }
-}
-
-static inline __attribute__((always_inline)) uint32_t luma16x2(uint32_t r, uint32_t g, uint32_t b)
-{
-    // 38470 G does not fit into a signed factor: 19235 * 2 G
-    const uint32_t k = PACK16(19595, 19235), bias = 32768u - (128u << 16);
-    uint32_t y0 = (uint32_t)smlad(pkhbt(r, 2 * g), k, smlabb(b, 7471, (int32_t)bias));
-    uint32_t y1 = (uint32_t)smlad((r >> 16) | ((2 * g) & 0xFFFF0000u), k, smlatb(b, 7471, (int32_t)bias));
-    return (y0 >> 16) | (y1 & 0xFFFF0000u);
-}
-
+// The 16-bit formats, two pixels at a time, straight from their 4 to 6 bits per color: the factors contain
+// the step to 8 bits. Color from the brightness: Cb = 0.564 (B - Y), Cr = 0.713 (R - Y). Few constants and
+// operations matter here: with more, the compiler loads them again for every pixel. Differs from
+// convertMcuScalar16 by 1 at most (brightness) or 2 (color).
 static inline __attribute__((always_inline)) void convertMcu16(int16_t yBlk[4][64], int16_t *cb, int16_t *cr,
                                                                const uint8_t *fb, uint32_t format, uint32_t stride,
                                                                uint32_t x0, uint32_t y0, uint32_t *hash)
 {
+#define FIX16(v) ((int32_t)((v) * 2048 + 0.5))
+    const double rb = format == JPEG_FMT_RGBA4 ? 17.0 : 255.0 / 31, g6 = format == JPEG_FMT_RGB565 ? 255.0 / 63 : rb;
+    const uint32_t shiftR = format == JPEG_FMT_RGBA4 ? 12 : 11;
+    const uint32_t shiftG = format == JPEG_FMT_RGB565 ? 5 : format == JPEG_FMT_RGB5A1 ? 6 : 8;
+    const uint32_t shiftB = format == JPEG_FMT_RGB565 ? 0 : format == JPEG_FMT_RGB5A1 ? 1 : 4;
+    const uint32_t maskRb = format == JPEG_FMT_RGBA4 ? 0x000F000F : 0x001F001F;
+    const uint32_t maskG = format == JPEG_FMT_RGB565 ? 0x003F003F : maskRb;
+    const uint32_t kRG = PACK16(FIX16(0.299 * rb), FIX16(0.587 * g6)), kB = (uint32_t)FIX16(0.114 * rb);
+    const int32_t biasY = 1024 - (128 << 11);
+    // Of the sums of 4 pixels; the sum of Y - 128 is 512 too low
+    const uint32_t kCb = PACK16((int32_t)(0.564 / 4 * rb * 8192 + 0.5), -(int32_t)(0.564 / 4 * 8192 + 0.5));
+    const uint32_t kCr = PACK16((int32_t)(0.713 / 4 * rb * 8192 + 0.5), -(int32_t)(0.713 / 4 * 8192 + 0.5));
+    const int32_t biasCb = 4096 - 512 * (int32_t)(0.564 / 4 * 8192 + 0.5), biasCr = 4096 - 512 * (int32_t)(0.713 / 4 * 8192 + 0.5);
+#undef FIX16
     uint32_t h = hash ? *hash : 0;
-    for(int y = 0; y < 8; y++)
-    {
-        const u32a *row0 = (const u32a *)(fb + (y0 + 2 * y) * stride + x0 * 2);
-        const u32a *row1 = (const u32a *)((const uint8_t *)row0 + stride);
-        int16_t *dst = yBlk[(y >> 2) * 2] + ((2 * y) & 7) * 8;
-        for(int x = 0; x < 8; x++)
+    const u32a *row = (const u32a *)(fb + y0 * stride + x0 * 2);
+    for(int half = 0; half < 4; half += 2)
+        for(int y = 0; y < 4; y++, row = (const u32a *)((const uint8_t *)row + 2 * stride - 32))
         {
-            uint32_t a = row0[x], b = row1[x];
-            if(hash)
-                h = hashStep(h, a, b);
-            uint32_t ra, ga, ba, rb, gb, bb;
-            unpack16(a, format, &ra, &ga, &ba);
-            unpack16(b, format, &rb, &gb, &bb);
-            int16_t *d = dst + (x >> 2) * 64 + ((2 * x) & 7);
-            ((u32a *)d)[0] = luma16x2(ra, ga, ba);
-            ((u32a *)(d + 8))[0] = luma16x2(rb, gb, bb);
-
-            uint32_t R = ra + rb, G = ga + gb, B = ba + bb; // sums of the columns; the factors add the two columns
-            cb[y * 8 + x] = (int16_t)(smlad(R, PACK16(-11059, -11059), smlad(G, PACK16(-21709, -21709),
-                                      smlad(2 * B, PACK16(16384, 16384), 1 << 17))) >> 18);
-            cr[y * 8 + x] = (int16_t)(smlad(2 * R, PACK16(16384, 16384), smlad(G, PACK16(-27439, -27439),
-                                      smlad(B, PACK16(-5329, -5329), 1 << 17))) >> 18);
+            u32a *d = (u32a *)(yBlk[half] + y * 16);
+            for(int x = 0; x < 8; x++, row++, d++)
+            {
+                if(x == 4)
+                    d += 32 - 4; // the block to the right
+                uint32_t a = row[0], b = *(const u32a *)((const uint8_t *)row + stride);
+                if(hash)
+                    h = hashStep(h, a, b);
+                uint32_t r = (a >> shiftR) & maskRb, g = (a >> shiftG) & maskG, bl = (a >> shiftB) & maskRb;
+                int32_t p0 = smlabb(r, kRG, smlabt(g, kRG, smlabb(bl, kB, biasY)));
+                int32_t p1 = smlatb(r, kRG, smlatt(g, kRG, smlatb(bl, kB, biasY)));
+                uint32_t ya = pkhtbAsr11((uint32_t)p1 << 5, p0);
+                d[0] = ya;
+                uint32_t r2 = (b >> shiftR) & maskRb, g2 = (b >> shiftG) & maskG, bl2 = (b >> shiftB) & maskRb;
+                p0 = smlabb(r2, kRG, smlabt(g2, kRG, smlabb(bl2, kB, biasY)));
+                p1 = smlatb(r2, kRG, smlatt(g2, kRG, smlatb(bl2, kB, biasY)));
+                uint32_t yb = pkhtbAsr11((uint32_t)p1 << 5, p0);
+                d[4] = yb;
+                r += r2;
+                bl += bl2;
+                r += r >> 16;
+                bl += bl >> 16;
+                ya = sadd16(ya, yb);
+                ya += ya >> 16; // (the low half is the sum)
+                *cb++ = (int16_t)(smlad(pkhbt(bl, ya), kCb, biasCb) >> 13);
+                *cr++ = (int16_t)(smlad(pkhbt(r, ya), kCr, biasCr) >> 13);
+            }
         }
-    }
     if(hash)
         *hash = h;
 }

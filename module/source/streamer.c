@@ -101,8 +101,11 @@
 *     0x36 mode                 : sound of the DSP: 0 off (at every start), 1 IMA ADPCM,
 *                                 2 PCM; sent as 0x42 while streaming
 *     0x38 top8 bottom8 flags8  : codec of each screen, kept until the connection ends (at first 0):
-*                                 0 JPEG (as described here), 1 JPEG+, 2 H.264. Only with start flag
-*                                 bit4 over TCP, else JPEG. Frames of 1 and 2 come as 0x44.
+*                                 0 JPEG (as described here), 1 JPEG+, 2 H.264, 3 (top screen
+*                                 only) JPEG+ or, if the link is too slow for it, H.264: may
+*                                 change with every key frame, needs automatic quality (0x2B
+*                                 mode 2). Only with start flag bit4 over TCP, else JPEG.
+*                                 Frames of 1 and 2 come as 0x44.
 *                                 flags bit0: encode on core 0, too, in the time the game leaves
 *     0x32 core8 ms16           : idle meter on a core for ms16 ms, in the background
 *                                 (info: meterIdlePermille, -1 while running)
@@ -169,6 +172,7 @@
 #include "csvc.h"
 #include "jpeg.h"
 #include "codec.h"
+#include "version.h" // made by the Makefile
 #include "remote_input.h"
 #include "web.h"
 
@@ -1165,7 +1169,7 @@ static int pickUnit(u8 screens, bool split, u64 now, s32 me)
 #define LINK_RATE_MAX   2500000u
 #define JPEG_HEADERS    620     // about, does not depend on the quality
 
-enum { BUDGET_FULL, BUDGET_DELTA, BUDGET_CODEC }; // kinds of frames, see mcuSize
+enum { BUDGET_FULL, BUDGET_DELTA, BUDGET_CODEC, BUDGET_H264, NUM_BUDGETS }; // kinds of frames, see mcuSize
 
 static volatile u32 linkRate = LINK_RATE_START; // bytes/s, written by the session thread
 static struct {
@@ -1182,7 +1186,8 @@ static struct {
     u32 share;              // part of the allowed size that is used, 1/256 (see budgetShare)
     u32 waitPct;            // smoothed
     u64 shareTick, waitTicks;
-    u32 mcuSize[2][3];      // [screen][full, changed blocks, other codec]: size of a block at quality 85, 1/16 bytes
+    u32 topAllowed;         // bytes the last image of the top screen was allowed to have
+    u32 mcuSize[2][NUM_BUDGETS]; // [screen][full, changed blocks, JPEG+, H.264]: size of a block at quality 85, 1/16 bytes
 } budget;
 
 // Frame size relative to quality 85 (256), at qualities 5, 10 .. 100.
@@ -1223,7 +1228,7 @@ static void budgetReset(void)
     for(u32 i = 0; i < 2; i++)
     {
         budget.mcuSize[i][BUDGET_FULL] = budget.mcuSize[i][BUDGET_DELTA] = 100 * 16; // 37 KB for a full top screen
-        budget.mcuSize[i][BUDGET_CODEC] = 50 * 16;
+        budget.mcuSize[i][BUDGET_CODEC] = budget.mcuSize[i][BUDGET_H264] = 50 * 16;
     }
     linkRate = LINK_RATE_START;
 }
@@ -1294,6 +1299,8 @@ static int budgetQuality(u32 u, bool split, u32 image, u32 kind, u32 numMcus)
         if(allowed < least)
             allowed = least;
         allowed = allowed * (s32)budget.share / 256;
+        if(s == 1)
+            budget.topAllowed = (u32)allowed;
 
         q = maxQ;
         while(q > minQ && (u64)size * relativeSize((u32)q) / 256 > (u32)allowed)
@@ -1323,7 +1330,7 @@ static void budgetFrame(u32 u, u32 kind, u32 numMcus, int q, u32 size)
 {
     u32 s = u != 0;
     budgetLock();
-    u32 headers = kind == BUDGET_CODEC ? 0 : JPEG_HEADERS;
+    u32 headers = kind >= BUDGET_CODEC ? 0 : JPEG_HEADERS;
     u32 ref = size > headers ? (size - headers) * 256 / relativeSize((u32)q) : 0;
     budget.unitSize[u] = ref;
     if(ref != 0 && numMcus != 0)
@@ -1389,6 +1396,7 @@ static bool partUnchanged(u32 u)
 #define TEAM_ADDR       (BUFFERS_ADDR + BUFFERS_STRIDE) // encoder 1's, which does not run then
 
 static const Codec *const codecs[NUM_CODECS] = { NULL, &codecJpegPlus, &codecH264 };
+#define CODEC_AUTO      3           // top screen: JPEG+ or H.264, see autoFormat
 static volatile u8 screenCodec[2];  // index 1 top, 0 bottom
 static volatile bool useCore0 = true;
 static u64 core0Retry;              // not before: the game needed the core
@@ -1399,7 +1407,7 @@ static struct {
     u8 *mem;                        // NULL: not in use
     u32 size;
     const Codec *codec[2];          // per screen, NULL: JPEG
-    void *work[2];
+    void *work[2], *topWork[2];     // topWork: of JPEG+ and H.264, if the format is automatic
     CodecEnv env;
     Handle thread[NUM_HELPERS], start[NUM_HELPERS], finished;
     s32 core[NUM_HELPERS];
@@ -1513,6 +1521,90 @@ static void stopTeam(void)
     memset(&team, 0, sizeof(team));
 }
 
+// Automatic format of the top screen. JPEG+ is the fast one (60 images/s), H.264 needs about half the
+// data, but twice the time. So: H.264 once the link only leaves a poor quality for JPEG+, and back when
+// JPEG+ would be good again. That is known from the sizes of both right after a change; the pause
+// before going back gets longer each time it turns out to be too early.
+#define AUTO_POOR   45
+#define AUTO_GOOD   58
+static struct {
+    bool h264;
+    u64 since;          // last change
+    u64 sign;           // since when the reason to change has been there, 0: it is not
+    u32 quality;        // smoothed, * 256; 0: none yet
+    u32 need;           // H.264: size JPEG+ would have at AUTO_GOOD, in percent of the allowed one, * 256
+    u32 jpegSize;       // H.264: budget size of JPEG+ at the change
+    u32 ratio;          // JPEG+ to H.264, * 256; 0: not known yet
+    u32 pause;          // seconds
+    u32 changes;
+} autoTop;
+
+static inline u32 smooth(u32 average, u32 value) // value * 256, over ~1 s
+{
+    return average == 0 ? value * 256 : average + (s32)(value * 256 - average) / 32;
+}
+
+// Before an image of the top screen. True: change the format
+static bool autoFormat(u64 now)
+{
+    const u64 second = SYSCLOCK_ARM11;
+    u32 q = budget.fullQ[1], maxQ = (u32)maxQuality[1];
+    if(autoQuality != 2 || q == 0 || budget.topAllowed == 0)
+        return false; // a fixed quality says nothing about the link
+    if(autoTop.since == 0)
+        autoTop.since = now;
+    u64 age = now - autoTop.since;
+    autoTop.quality = smooth(autoTop.quality, q);
+    bool reason;
+    u64 wait;
+    if(!autoTop.h264)
+    {
+        u32 poor = maxQ * 3 / 4 < AUTO_POOR ? maxQ * 3 / 4 : AUTO_POOR;
+        reason = age > 3 * second && autoTop.quality < poor * 256;
+        wait = 2 * second;
+    }
+    else
+    {
+        u32 size = budget.mcuSize[1][BUDGET_H264], good = maxQ < AUTO_GOOD ? maxQ : AUTO_GOOD;
+        if(age < 2 * second || size == 0)
+            return false;
+        if(autoTop.ratio == 0)
+        {
+            autoTop.ratio = autoTop.jpegSize * 256 / size;
+            autoTop.ratio = autoTop.ratio < 256 ? 256 : (autoTop.ratio > 1024 ? 1024 : autoTop.ratio);
+        }
+        u32 jpeg = (u32)((u64)size * autoTop.ratio / 256 * MAX_MCUS / 16 * relativeSize(good) / 256);
+        u32 percent = jpeg / (budget.topAllowed / 100 + 1);
+        autoTop.need = smooth(autoTop.need, percent > 1000 ? 1000 : percent);
+        // Or the link has become faster without notice (it is only measured when it is used fully): try
+        bool idle = age > 30 * second && autoTop.quality >= (maxQ - 1) * 256;
+        reason = age > autoTop.pause * second && (idle || autoTop.need < 90 * 256);
+        wait = 4 * second;
+    }
+    if(!reason)
+    {
+        autoTop.sign = 0;
+        return false;
+    }
+    if(autoTop.sign == 0)
+        autoTop.sign = now;
+    if(now - autoTop.sign < wait)
+        return false;
+
+    if(!autoTop.h264)
+    {
+        bool early = autoTop.changes != 0 && age < 20 * second;
+        autoTop.pause = !early ? 8 : (autoTop.pause < 120 ? autoTop.pause * 2 : 240);
+        autoTop.jpegSize = budget.mcuSize[1][BUDGET_CODEC];
+    }
+    autoTop.h264 = !autoTop.h264;
+    autoTop.since = now;
+    autoTop.sign = 0;
+    autoTop.quality = autoTop.need = autoTop.ratio = 0;
+    autoTop.changes++;
+    return true;
+}
+
 static bool core0Wanted(void)
 {
     return useCore0 && svcGetSystemTick() >= core0Retry;
@@ -1533,21 +1625,32 @@ static bool startTeam(bool allowHelpers)
     if(allowHelpers && core0Wanted())
         cores[wanted++] = 0;
 
-    u32 workSize[2] = { 0, 0 }, stacks = wanted * HELPER_STACK, size = stacks;
+    // Automatic: memory for both formats. H.264 is too slow for one core alone
+    bool both = (streamScreens & 1) && screenCodec[1] == CODEC_AUTO && wanted != 0;
+    const Codec *first[2];
     for(u32 s = 0; s < 2; s++)
     {
-        const Codec *codec = (streamScreens & (s ? 1 : 2)) ? codecs[screenCodec[s]] : NULL;
-        if(codec != NULL)
-            workSize[s] = ((u32)codec->workSize(SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, wanted + 1) + 31) & ~31u;
-        size += workSize[s];
+        u32 id = screenCodec[s] == CODEC_AUTO ? 1 : screenCodec[s];
+        first[s] = (streamScreens & (s ? 1 : 2)) ? codecs[id] : NULL;
     }
-    size = (size + 0xFFF) & ~0xFFFu;
-    if(size > BUFFERS_STRIDE)
-        return false;
+    u32 workSize[3], stacks = wanted * HELPER_STACK, size = 0;
     Result res = -1;
     u32 addr = 0;
-    for(u32 region = 0; region < 2 && R_FAILED(res); region++)
+    for(u32 attempt = both ? 0 : 2; attempt < 4 && R_FAILED(res); attempt++) // BASE and SYSTEM, then only JPEG+
     {
+        u32 region = attempt & 1;
+        both = attempt < 2;
+        size = stacks;
+        for(u32 s = 0; s < 3; s++)
+        {
+            const Codec *codec = s < 2 ? first[s] : (both ? &codecH264 : NULL);
+            workSize[s] = codec == NULL ? 0 :
+                ((u32)codec->workSize(SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, wanted + 1) + 31) & ~31u;
+            size += workSize[s];
+        }
+        size = (size + 0xFFF) & ~0xFFFu;
+        if(size > BUFFERS_STRIDE)
+            continue;
         if(region == 0 && regionFree(3) < (s64)size + CAPTURE_BUF_SIZE + NUM_SLOTS * SLOT_BUF_SIZE + BASE_RESERVE)
             continue; // the encoder's buffers come after this
         res = svcControlMemoryEx(&addr, TEAM_ADDR, 0, size,
@@ -1582,10 +1685,21 @@ static bool startTeam(bool allowHelpers)
     {
         if(workSize[s] == 0)
             continue;
-        ok = codecs[screenCodec[s]]->init(work, workSize[s], SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, &team.env);
-        team.codec[s] = codecs[screenCodec[s]];
+        ok = first[s]->init(work, workSize[s], SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, &team.env);
+        team.codec[s] = first[s];
         team.work[s] = work;
         work += workSize[s];
+    }
+    if(ok && workSize[2] != 0 && team.numHelpers != 0)
+    {
+        ok = codecH264.init(work, workSize[2], SCREEN_HEIGHT, TOP_WIDTH, &team.env);
+        team.topWork[0] = team.work[1];
+        team.topWork[1] = work;
+        if(autoTop.h264) // as before the encoders were restarted
+        {
+            team.codec[1] = &codecH264;
+            team.work[1] = work;
+        }
     }
     if(!ok)
         stopTeam();
@@ -1598,6 +1712,12 @@ static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64
 {
     u32 s = u != 0, numMcus = MCUS_X * (c->ci.columns / 16);
     ScreenState *st = &screenState[u];
+    if(s == 1 && team.topWork[1] != NULL && autoFormat(t1))
+    {
+        team.codec[1] = autoTop.h264 ? &codecH264 : &codecJpegPlus;
+        team.work[1] = team.topWork[autoTop.h264];
+        st->numMcus = 0; // a key frame
+    }
     const Codec *codec = team.codec[s];
     bool h264 = codec == &codecH264;
     u32 generation = keyGeneration;
@@ -1606,7 +1726,7 @@ static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64
     // with less, JPEG+ needs a key frame for that
     bool refine = !key && sameSample && st->stillQuality < maxQuality[s] && t1 - st->changedAt >= REFRESH_TICKS;
     bool sendKey = key || (refine && !h264);
-    u32 kind = sendKey ? BUDGET_FULL : BUDGET_CODEC;
+    u32 kind = sendKey ? BUDGET_FULL : h264 ? BUDGET_H264 : BUDGET_CODEC;
     bool budgeted = autoQuality == 2 && !refine;
     int q = refine ? maxQuality[s] : budgeted ? budgetQuality(u, false, c->image, kind, numMcus) : streamQuality[s];
 
@@ -1679,7 +1799,7 @@ static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64
     slot->unit = (u8)u;
     slot->part = slot->complete = slot->delta = false;
     slot->partRow = slot->partRows = 0;
-    slot->codec = screenCodec[s];
+    slot->codec = h264 ? 2 : 1;
     slot->key = h264 ? slot->data[4] == 0x67 : sendKey; // (H.264 may have needed a second try, as a key frame)
     slot->seq = c->seq;
     slot->shownMs = c->shownMs;
@@ -2934,6 +3054,7 @@ static bool startStreaming(Session *s, u8 screens, u8 quality, u8 transport, u16
     linkRateSample(0, 0, true);
     chromaQualityMax = 0; // per stream, like the quality (0x33 after the start)
     core0Retry = core0Pause = 0;
+    memset(&autoTop, 0, sizeof(autoTop));
     bottomMinFps = 0;
     preferBottom = false;
     maxFps[0] = maxFps[1] = 0;
@@ -3028,7 +3149,7 @@ static void sendInfo(Session *s)
     u64 streamTicks = (statEndTick ? statEndTick : svcGetSystemTick()) - statStartTick;
     char text[3000];
     int n = snprintf(text, sizeof(text),
-        "new3ds=%d encoders=%lu listenSndbuf=%lu listenSndbufRes=%ld cores=%ld,%ld tcpSndbuf=%d tcpRcvbuf=%d udpSndbuf=%d sndbufSetting=%lu "
+        "build=" BUILD_ID " new3ds=%d encoders=%lu listenSndbuf=%lu listenSndbufRes=%ld cores=%ld,%ld tcpSndbuf=%d tcpRcvbuf=%d udpSndbuf=%d sndbufSetting=%lu "
         "topFmt=%lu topStride=%lu botFmt=%lu botStride=%lu encoded=%lu sent=%lu skipped=%lu "
         "lastCaptureUs=%lu lastEncodeUs=%lu flipsTop=%lu flipsBottom=%lu "
         "dmaCaptures=%lu cpuCaptures=%lu dmaTimeouts=%lu ownerLookups=%lu topFb=%08lX botFb=%08lX "
@@ -3076,7 +3197,7 @@ static void sendInfo(Session *s)
             " audioMode=%u audioFrames=%lu audioMissed=%lu audioTorn=%lu audioDropped=%lu dspBank2=%02X dspBank6=%02X dspOutput=%X,%X dspHeadphones=%X,%X audioForced=%lu"
             " remoteInput=%d remoteInputRes=%08lX pairedCapture=%d l2id=%08lX l2ctrl=%lX l2aux=%08lX l2tag=%lX l2data=%lX l2prefetch=%08lX invalidates=%lu invalidateUs=%lu"
             " codecTop=%u codecBottom=%u codecCores=%lu codecMemKB=%lu codecWaitUs=%lu core0=%d core0Drops=%lu core0Boosts=%lu"
-            " linkRate=%lu budgetCredit=%ld budgetShare=%lu maxFpsTop=%u maxFpsBottom=%u keepAlive=%d chromaQualityMax=%u dmaMode=%u splitTop=%d splitAllowed=%d core2Mode=%u core2Free=%d core2Foreign=%lu core2ForeignPid=%lu core2Broken=%d core2Scans=%lu core2ScanUs=%lu core2FullScanUs=%lu "
+            " autoH264=%d autoChanges=%lu autoNeedPct=%lu autoRatioPct=%lu autoPause=%lu linkRate=%lu budgetCredit=%ld budgetShare=%lu maxFpsTop=%u maxFpsBottom=%u keepAlive=%d chromaQualityMax=%u dmaMode=%u splitTop=%d splitAllowed=%d core2Mode=%u core2Free=%d core2Foreign=%lu core2ForeignPid=%lu core2Broken=%d core2Scans=%lu core2ScanUs=%lu core2FullScanUs=%lu "
             "core2Switches=%lu appPid=%lu appAffinity=%X gameHandleOpen=%d gameHandleDrops=%lu"
             " wifiSamples=%lu wifiClkOnPct=%lu wifiBus1bitPct=%lu wifiData32Pct=%lu wifiClk=%04X wifiClkOr=%04X "
             "wifiClkAnd=%04X wifiOpt=%04X wifiBlkLen=%u wifiDataCtl=%04X wifiCtl32=%04X wifiBlkLen32=%u",
@@ -3091,6 +3212,8 @@ static void sendInfo(Session *s)
             (unsigned long)invalidateCount, (unsigned long)(invalidateCount ? ticksToUs(invalidateTicks) / invalidateCount : 0),
             (unsigned)screenCodec[1], (unsigned)screenCodec[0], (unsigned long)(team.mem ? team.env.cores : 0), (unsigned long)team.size >> 10,
             (unsigned long)(team.frames ? ticksToUs(team.waitTicks) / team.frames : 0), (int)team.hasCore0, (unsigned long)core0Drops, (unsigned long)core0Boosts,
+            (int)autoTop.h264, (unsigned long)autoTop.changes,
+            (unsigned long)autoTop.need / 256, (unsigned long)autoTop.ratio * 100 / 256, (unsigned long)autoTop.pause,
             (unsigned long)linkRate, (long)budget.credit, (unsigned long)budget.share, (unsigned)maxFps[1], (unsigned)maxFps[0], (int)keepAlive, (unsigned)chromaQualityMax, (unsigned)dmaMode, (int)splitTop, (int)splitAllowed, (unsigned)core2Mode, (int)core2Free, (unsigned long)core2Foreign, (unsigned long)core2ForeignPid, (int)core2Broken,
             (unsigned long)core2Scans, (unsigned long)core2ScanUs, (unsigned long)core2FullScanUs, (unsigned long)core2Switches,
             (unsigned long)appPid, (unsigned)appAffinityMask, (int)(gameHandle != 0), (unsigned long)gameHandleDrops,
@@ -3513,12 +3636,14 @@ static bool handleCommand(Session *s, u8 op)
             if(!recvAll(s->ctrl, a, 3))
                 return false;
         {
-            u8 top = a[0] < NUM_CODECS ? a[0] : 0, bottom = a[1] < NUM_CODECS ? a[1] : 0;
+            u8 top = a[0] <= CODEC_AUTO ? a[0] : 0, bottom = a[1] < NUM_CODECS ? a[1] : 0;
             bool core0 = (a[2] & 1) != 0;
             bool same = top == screenCodec[1] && bottom == screenCodec[0] && core0 == useCore0;
             screenCodec[1] = top;
             screenCodec[0] = bottom;
             useCore0 = core0;
+            if(!same)
+                memset(&autoTop, 0, sizeof(autoTop));
             if(s->streaming && !same)
             {
                 keyGeneration++;
