@@ -36,7 +36,7 @@ static void svcGetThreadPriority(s32 *p, Handle h) { (void)h; *p = 60; }
 static void svcSetThreadPriority(Handle h, s32 p) { (void)h; (void)p; }
 static void setupThreadVars(void) {}
 static void svcExitThread(void) {}
-static void invalidateCapture(u8 *d, u32 n) { (void)d; (void)n; }
+static void flushOwnCache(void) { }
 static vu32 core0Boosts;
 static struct {
     Handle thread[NUM_HELPERS], start[NUM_HELPERS], finished;

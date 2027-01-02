@@ -5,6 +5,7 @@ simulated link and encoder: which format is used, and how often does it change?
 import argparse, os, subprocess, tempfile
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../module/source/streamer.c")
 SHIM = r"""
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,16 +23,16 @@ static struct { u64 slotWaitTicks; } encoders[1];
 """
 MAIN = r"""
 static double rnd(double a, double b) { return a + (b - a) * rand() / RAND_MAX; }
-// Link (bytes/s) and size of a JPEG+ image at quality 85, in the first and in the second half
+// Link (bytes/s) and size of a JPEG+ image at quality 85, in the first and in the second half; the format wanted in
+// most of the last minute of each half (1: H.264, -1: any): a short try of the other one is fine
 static int run(const char *name, double l0, double l1, double s0, double s1, int wantEnd0, int wantEnd1, u32 most)
 {
     srand(1); T = 0; memset(&autoTop, 0, sizeof(autoTop)); encoders[0].slotWaitTicks = 0; budgetReset(); linkRateSample(0, 0, true);
-    double sendFree = 0, done[3] = { 0, 0, 0 }, nextTop = 0, nextBottom = 0, stall = rnd(0.5, 2.5), inH264 = 0, qSum = 0;
-    u32 n = 0, top = 0, end0 = 2; const double total = 240;
+    double sendFree = 0, done[3] = { 0, 0, 0 }, nextTop = 0, nextBottom = 0, stall = rnd(0.5, 2.5), inH264 = 0, qSum = 0, last[2][2] = { { 0 } };
+    u32 n = 0, top = 0; const double total = 240;
     while(T < total)
     {
         double link = T < total / 2 ? l0 : l1, size85 = (T < total / 2 ? s0 : s1) * rnd(.85, 1.15);
-        if(end0 == 2 && T >= total / 2) end0 = autoTop.h264;
         if(done[n % 3] > T) { encoders[0].slotWaitTicks += (u64)((done[n % 3] - T) * SYSCLOCK_ARM11); T = done[n % 3]; }
         bool isTop = nextTop <= nextBottom;
         double due = isTop ? nextTop : nextBottom;
@@ -43,10 +44,12 @@ static int run(const char *name, double l0, double l1, double s0, double s1, int
             bool h = autoTop.h264;
             u32 kind = key ? BUDGET_FULL : h ? BUDGET_H264 : BUDGET_CODEC;
             q = budgetQuality(1, false, (u32)(T * 60), kind, 375);
+            if(h && !key && q > AUTO_H264_MAX) q = AUTO_H264_MAX; // as codecFrame
             size = (u32)(size85 * (h ? .5 : 1) * (key ? 1.5 : 1) * relativeSize((u32)q) / 256);
             double t = h ? .0165 : .0085;
             budgetFrame(1, kind, 375, q, size);
             nextTop = nextTop + 1 / 60. > T ? nextTop + 1 / 60. : T; T += t;
+            if(fmod(T, total / 2) > 60) last[T >= total / 2][h] += t;
             top++; qSum += q; if(h) inH264 += 1;
         }
         else
@@ -61,7 +64,8 @@ static int run(const char *name, double l0, double l1, double s0, double s1, int
         sendFree = start + dur; done[n++ % 3] = sendFree;
         linkRateSample(size, (u64)(dur * SYSCLOCK_ARM11), false);
     }
-    bool ok = (wantEnd0 < 0 || (int)end0 == wantEnd0) && (wantEnd1 < 0 || autoTop.h264 == wantEnd1) && autoTop.changes <= most;
+    int end0 = last[0][1] > last[0][0], end1 = last[1][1] > last[1][0];
+    bool ok = (wantEnd0 < 0 || end0 == wantEnd0) && (wantEnd1 < 0 || end1 == wantEnd1) && autoTop.changes <= most;
     printf("%s %-34s top %2.0f fps, quality %2.0f, H.264 %3.0f%% of the images, %u changes\n", ok ? "ok  " : "FAIL", name,
            top / total, qSum / top, 100 * inH264 / top, autoTop.changes);
     return !ok;
@@ -88,5 +92,5 @@ code = part("#define LINK_RATE_START", "// Part u of the shared capture did not 
 with tempfile.TemporaryDirectory() as d:
     c, exe = os.path.join(d, "t.c"), os.path.join(d, "t")
     open(c, "w").write(SHIM + code + MAIN)
-    subprocess.run([*p.parse_args().cc.split(), "-O2", "-Wall", c, "-o", exe], check=True)
+    subprocess.run([*p.parse_args().cc.split(), "-O2", "-Wall", c, "-o", exe, "-lm"], check=True)
     raise SystemExit(subprocess.run([exe], timeout=60).returncode)
