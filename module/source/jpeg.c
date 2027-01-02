@@ -776,6 +776,73 @@ static inline __attribute__((always_inline)) void convertMcuRgba8(int16_t yBlk[4
     *hash = h;
 }
 
+// The 16-bit formats, two pixels at a time; the same results as convertMcuScalar16
+
+// Two pixels -> 8 bits per color, the first pixel in the low half
+static inline __attribute__((always_inline)) void unpack16(uint32_t v, uint32_t format, uint32_t *r, uint32_t *g, uint32_t *b)
+{
+    if(format == JPEG_FMT_RGBA4)
+    {
+        *r = ((v >> 8) & 0x00F000F0) | ((v >> 12) & 0x000F000F);
+        *g = ((v >> 4) & 0x00F000F0) | ((v >> 8) & 0x000F000F);
+        *b = (v & 0x00F000F0) | ((v >> 4) & 0x000F000F);
+        return;
+    }
+    *r = ((v >> 8) & 0x00F800F8) | ((v >> 13) & 0x00070007);
+    if(format == JPEG_FMT_RGB565)
+    {
+        *g = ((v >> 3) & 0x00FC00FC) | ((v >> 9) & 0x00030003);
+        *b = ((v << 3) & 0x00F800F8) | ((v >> 2) & 0x00070007);
+    }
+    else // RGB5A1
+    {
+        *g = ((v >> 3) & 0x00F800F8) | ((v >> 8) & 0x00070007);
+        *b = ((v << 2) & 0x00F800F8) | ((v >> 3) & 0x00070007);
+    }
+}
+
+static inline __attribute__((always_inline)) uint32_t luma16x2(uint32_t r, uint32_t g, uint32_t b)
+{
+    // 38470 G does not fit into a signed factor: 19235 * 2 G
+    const uint32_t k = PACK16(19595, 19235), bias = 32768u - (128u << 16);
+    uint32_t y0 = (uint32_t)smlad(pkhbt(r, 2 * g), k, smlabb(b, 7471, (int32_t)bias));
+    uint32_t y1 = (uint32_t)smlad((r >> 16) | ((2 * g) & 0xFFFF0000u), k, smlatb(b, 7471, (int32_t)bias));
+    return (y0 >> 16) | (y1 & 0xFFFF0000u);
+}
+
+static inline __attribute__((always_inline)) void convertMcu16(int16_t yBlk[4][64], int16_t *cb, int16_t *cr,
+                                                               const uint8_t *fb, uint32_t format, uint32_t stride,
+                                                               uint32_t x0, uint32_t y0, uint32_t *hash)
+{
+    uint32_t h = hash ? *hash : 0;
+    for(int y = 0; y < 8; y++)
+    {
+        const u32a *row0 = (const u32a *)(fb + (y0 + 2 * y) * stride + x0 * 2);
+        const u32a *row1 = (const u32a *)((const uint8_t *)row0 + stride);
+        int16_t *dst = yBlk[(y >> 2) * 2] + ((2 * y) & 7) * 8;
+        for(int x = 0; x < 8; x++)
+        {
+            uint32_t a = row0[x], b = row1[x];
+            if(hash)
+                h = hashStep(h, a, b);
+            uint32_t ra, ga, ba, rb, gb, bb;
+            unpack16(a, format, &ra, &ga, &ba);
+            unpack16(b, format, &rb, &gb, &bb);
+            int16_t *d = dst + (x >> 2) * 64 + ((2 * x) & 7);
+            ((u32a *)d)[0] = luma16x2(ra, ga, ba);
+            ((u32a *)(d + 8))[0] = luma16x2(rb, gb, bb);
+
+            uint32_t R = ra + rb, G = ga + gb, B = ba + bb; // sums of the columns; the factors add the two columns
+            cb[y * 8 + x] = (int16_t)(smlad(R, PACK16(-11059, -11059), smlad(G, PACK16(-21709, -21709),
+                                      smlad(2 * B, PACK16(16384, 16384), 1 << 17))) >> 18);
+            cr[y * 8 + x] = (int16_t)(smlad(2 * R, PACK16(16384, 16384), smlad(G, PACK16(-27439, -27439),
+                                      smlad(B, PACK16(-5329, -5329), 1 << 17))) >> 18);
+        }
+    }
+    if(hash)
+        *hash = h;
+}
+
 static inline __attribute__((always_inline)) void convertMcuFast(int16_t yBlk[4][64], int16_t *cb, int16_t *cr,
                                                                  const uint8_t *fb, uint32_t format, uint32_t stride,
                                                                  uint32_t x0, uint32_t y0, uint32_t *hash)
@@ -784,8 +851,12 @@ static inline __attribute__((always_inline)) void convertMcuFast(int16_t yBlk[4]
         convertMcuBgr8(yBlk, cb, cr, fb, stride, x0, y0, hash);
     else if(format == JPEG_FMT_RGBA8)
         convertMcuRgba8(yBlk, cb, cr, fb, stride, x0, y0, hash);
+    else if(format == JPEG_FMT_RGB565) // (a constant format: no tests in the loop)
+        convertMcu16(yBlk, cb, cr, fb, JPEG_FMT_RGB565, stride, x0, y0, hash);
+    else if(format == JPEG_FMT_RGB5A1)
+        convertMcu16(yBlk, cb, cr, fb, JPEG_FMT_RGB5A1, stride, x0, y0, hash);
     else
-        convertMcuScalar16(yBlk, cb, cr, fb, format, stride, x0, y0, hash);
+        convertMcu16(yBlk, cb, cr, fb, JPEG_FMT_RGBA4, stride, x0, y0, hash);
 }
 
 // ---------------------------------------------------------------------------

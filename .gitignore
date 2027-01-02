@@ -1,4 +1,5 @@
 build/
+build_bench/
 romfs/
 *.3dsx
 *.smdh

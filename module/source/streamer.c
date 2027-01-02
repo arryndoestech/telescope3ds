@@ -100,6 +100,10 @@
 *                                 while streaming, when it changes
 *     0x36 mode                 : sound of the DSP: 0 off (at every start), 1 IMA ADPCM,
 *                                 2 PCM; sent as 0x42 while streaming
+*     0x38 top8 bottom8 flags8  : codec of each screen, kept until the connection ends (at first 0):
+*                                 0 JPEG (as described here), 1 JPEG+, 2 H.264. Only with start flag
+*                                 bit4 over TCP, else JPEG. Frames of 1 and 2 come as 0x44.
+*                                 flags bit0: encode on core 0, too, in the time the game leaves
 *     0x32 core8 ms16           : idle meter on a core for ms16 ms, in the background
 *                                 (info: meterIdlePermille, -1 while running)
 *
@@ -136,6 +140,10 @@
 *       the blocks changed and as the 500 ms refresh of a still screen. The
 *       packed JPEG has full-resolution chroma (4:4:4, 8x8 MCUs, so each
 *       16x16 block spans two MCU rows), the full frames 4:2:0.
+*     0x44 frame of another codec (0x38) over TCP, same header as 0x38, always the whole screen:
+*       chunkIdx = codec, chunkCount bit0 = key frame (needs no earlier frame); the packet follows.
+*       1: see codecs/jpegplus.c. 2: H.264, constrained baseline, Annex B, no reordering, full range
+*       BT.601. Every packet needs the ones before it: a client that lost one asks for a key frame (0x2A)
 *     0x42 u8 mode u8 0 u16 count u16 frame u16 0 : sound, count stereo samples at 32728 Hz
 *       (the DSP's final mix: not the sounds of the CSND hardware). frame = number of the
 *       first DSP frame (160 samples; a gap = lost). Mode 2: count * (s16 left, s16
@@ -160,6 +168,7 @@
 #include "minisoc.h"
 #include "csvc.h"
 #include "jpeg.h"
+#include "codec.h"
 #include "remote_input.h"
 #include "web.h"
 
@@ -315,7 +324,7 @@ static void miniSocStepLogger(u32 step)
 #define SLOT_BUF_SIZE       0x30000
 #define SLOT_HEADROOM       64 // room for the frame header (and the one of WebSocket) in front of the data
 #define SLOT_DATA_CAP       (SLOT_BUF_SIZE - SLOT_HEADROOM)
-#define NUM_SLOTS           2
+#define NUM_SLOTS           3 // with 2, every short stall of the Wi-Fi stopped the encoder
 #define NUM_ENCODERS        2
 #define BUFFERS_ADDR        0x0A000000 // free: miniSoc uses 0x08000000 (+0x100000)
 #define BUFFERS_STRIDE      0x200000   // address space reserved per encoder
@@ -337,6 +346,8 @@ typedef struct FrameSlot {
     u32 captureUs;
     u32 encodeUs;
     bool delta;      // changed-blocks frame (0x40)
+    u8 codec;        // 0 JPEG, else a frame of another codec (0x44)
+    bool key;        // and whether it is a key frame
 } FrameSlot;
 
 #define MCUS_X      (SCREEN_HEIGHT / 16)
@@ -884,6 +895,7 @@ typedef struct ScreenState {
     u32 lastImage;    // its image number (displayedImage)
     u64 due;          // frame rate limit: ideal time of the next frame
     u64 lastVerified; // keep-alive mode: last time a still screen was compared in full
+    u64 changedAt;    // other codecs: the last frame that changed something
     u8 stillQuality;  // quality of the full frame the client has, 0: it has block updates
     u32 lastSample;   // its sparse hash
     u32 lastHash;     // full hash of the last frame produced
@@ -1153,6 +1165,8 @@ static int pickUnit(u8 screens, bool split, u64 now, s32 me)
 #define LINK_RATE_MAX   2500000u
 #define JPEG_HEADERS    620     // about, does not depend on the quality
 
+enum { BUDGET_FULL, BUDGET_DELTA, BUDGET_CODEC }; // kinds of frames, see mcuSize
+
 static volatile u32 linkRate = LINK_RATE_START; // bytes/s, written by the session thread
 static struct {
     u32 lock;
@@ -1165,7 +1179,10 @@ static struct {
     u32 rateImage[2];       // images per second of the app: count and time of the last measurement
     u64 rateTick[2];
     u32 imageFps[2];        // 0: unknown (or not flipping)
-    u32 mcuSize[2][2];      // [screen][changed blocks]: size of a block at quality 85, 1/16 bytes
+    u32 share;              // part of the allowed size that is used, 1/256 (see budgetShare)
+    u32 waitPct;            // smoothed
+    u64 shareTick, waitTicks;
+    u32 mcuSize[2][3];      // [screen][full, changed blocks, other codec]: size of a block at quality 85, 1/16 bytes
 } budget;
 
 // Frame size relative to quality 85 (256), at qualities 5, 10 .. 100.
@@ -1201,14 +1218,41 @@ static void budgetUnlock(void)
 static void budgetReset(void)
 {
     memset(&budget, 0, sizeof(budget));
-    budget.tick = svcGetSystemTick();
-    for(u32 i = 0; i < 4; i++)
-        budget.mcuSize[i >> 1][i & 1] = 100 * 16; // 37 KB for a full top screen
+    budget.tick = budget.shareTick = svcGetSystemTick();
+    budget.share = 256;
+    for(u32 i = 0; i < 2; i++)
+    {
+        budget.mcuSize[i][BUDGET_FULL] = budget.mcuSize[i][BUDGET_DELTA] = 100 * 16; // 37 KB for a full top screen
+        budget.mcuSize[i][BUDGET_CODEC] = 50 * 16;
+    }
     linkRate = LINK_RATE_START;
 }
 
+// The frame rate comes first: while the encoder waits for the sender, the frames get smaller, and
+// slowly larger again after that. Every 500 ms; the constants come from a simulation, too.
+static void budgetShare(u64 now)
+{
+    u64 dt = now - budget.shareTick;
+    if(dt < SYSCLOCK_ARM11 / 2)
+        return;
+    u64 wait = encoders[0].slotWaitTicks;
+    u32 pct = wait > budget.waitTicks ? (u32)((wait - budget.waitTicks) * 100 / dt) : 0;
+    budget.shareTick = now;
+    budget.waitTicks = wait;
+    budget.waitPct = (budget.waitPct * 2 + (pct > 100 ? 100 : pct) * 3) / 5;
+    if(budget.waitPct > 15)
+    {
+        u32 less = (budget.waitPct - 15) / 2; // percent
+        budget.share = budget.share * (100 - (less > 20 ? 20 : less)) / 100;
+        if(budget.share < 90)
+            budget.share = 90;
+    }
+    else if(budget.waitPct < 9)
+        budget.share = budget.share + 5 > 256 ? 256 : budget.share + 5;
+}
+
 // Quality for a frame of numMcus blocks of unit u
-static int budgetQuality(u32 u, bool split, u32 image, bool delta, u32 numMcus)
+static int budgetQuality(u32 u, bool split, u32 image, u32 kind, u32 numMcus)
 {
     u32 s = u != 0;
     int maxQ = maxQuality[s], minQ = autoMinQuality < maxQ ? autoMinQuality : maxQ;
@@ -1217,6 +1261,7 @@ static int budgetQuality(u32 u, bool split, u32 image, bool delta, u32 numMcus)
     s32 rate = (s32)(linkRate / 10 * 9);
     u64 dt = now - budget.tick;
     budget.tick = now;
+    budgetShare(now);
     if(dt > SYSCLOCK_ARM11 / 25)
         dt = SYSCLOCK_ARM11 / 25; // the time of a stall is lost, not saved up
     s32 credit = budget.credit + (s32)((u64)rate * dt / SYSCLOCK_ARM11);
@@ -1227,7 +1272,7 @@ static int budgetQuality(u32 u, bool split, u32 image, bool delta, u32 numMcus)
         q = budget.topQ < maxQ ? budget.topQ : maxQ; // no visible seam between the parts
     else
     {
-        u32 size = numMcus * budget.mcuSize[s][delta] / 16;
+        u32 size = numMcus * budget.mcuSize[s][kind] / 16;
         if(split && u != 0)
             size += budget.unitSize[3 - u];
         u64 since = now - budget.rateTick[s];
@@ -1248,11 +1293,12 @@ static int budgetQuality(u32 u, bool split, u32 image, bool delta, u32 numMcus)
         allowed += credit / 12;
         if(allowed < least)
             allowed = least;
+        allowed = allowed * (s32)budget.share / 256;
 
         q = maxQ;
         while(q > minQ && (u64)size * relativeSize((u32)q) / 256 > (u32)allowed)
             q--;
-        if(!delta)
+        if(kind != BUDGET_DELTA)
         {
             // Down at once, up slowly, and no flicker by one or two points
             int last = budget.fullQ[s];
@@ -1273,15 +1319,16 @@ static int budgetQuality(u32 u, bool split, u32 image, bool delta, u32 numMcus)
 }
 
 // size 0: the unit did not change
-static void budgetFrame(u32 u, bool delta, u32 numMcus, int q, u32 size)
+static void budgetFrame(u32 u, u32 kind, u32 numMcus, int q, u32 size)
 {
     u32 s = u != 0;
     budgetLock();
-    u32 ref = size > JPEG_HEADERS ? (size - JPEG_HEADERS) * 256 / relativeSize((u32)q) : 0;
+    u32 headers = kind == BUDGET_CODEC ? 0 : JPEG_HEADERS;
+    u32 ref = size > headers ? (size - headers) * 256 / relativeSize((u32)q) : 0;
     budget.unitSize[u] = ref;
     if(ref != 0 && numMcus != 0)
     {
-        u32 *m = &budget.mcuSize[s][delta];
+        u32 *m = &budget.mcuSize[s][kind];
         *m = (*m + ref * 16 / numMcus) / 2;
     }
     s32 credit = budget.credit - (s32)size, least = -(s32)(linkRate / 10);
@@ -1329,6 +1376,322 @@ static bool partUnchanged(u32 u)
         return true;
     pairFinish(u);
     return false;
+}
+
+// ----------------------------------------------------------------------
+// Other codecs (0x38): encoder 0 (core 3) takes both screens in turn and splits
+// every image between itself and helper threads: on core 2 while nothing else
+// uses it, and on core 0 with the lowest priority, in the time the game leaves.
+
+#define NUM_CODECS      3
+#define NUM_HELPERS     2
+#define HELPER_STACK    0x4000
+#define TEAM_ADDR       (BUFFERS_ADDR + BUFFERS_STRIDE) // encoder 1's, which does not run then
+
+static const Codec *const codecs[NUM_CODECS] = { NULL, &codecJpegPlus, &codecH264 };
+static volatile u8 screenCodec[2];  // index 1 top, 0 bottom
+static volatile bool useCore0 = true;
+static u64 core0Retry;              // not before: the game needed the core
+static u32 core0Pause, core0Drops;  // seconds
+static vu32 core0Boosts;
+
+static struct {
+    u8 *mem;                        // NULL: not in use
+    u32 size;
+    const Codec *codec[2];          // per screen, NULL: JPEG
+    void *work[2];
+    CodecEnv env;
+    Handle thread[NUM_HELPERS], start[NUM_HELPERS], finished;
+    s32 core[NUM_HELPERS];
+    u32 numHelpers;
+    bool hasCore0, hasCore2;
+    volatile bool quit;
+    // The jobs of one run(): taken with a compare-and-swap of `ticket` (number of the run << 16 |
+    // jobs << 8 | next job). Who got one may use the rest: the run ends only after that job, too.
+    void (*job)(void *, uint32_t);
+    void *arg;
+    u32 run, ticket, left;
+    const u8 *fb;                   // the image, and its number
+    u32 fbSize, image;
+    bool fbFromCpu;                 // copied by the CPU: the caches agree, and may hold the only copy
+    u64 frameWait, waitTicks;       // for helpers that were not done yet: last frame, all
+    u32 frames, slow;
+    volatile bool core0Busy;
+} team;
+
+static s32 teamTake(void)
+{
+    u32 t = __atomic_load_n(&team.ticket, __ATOMIC_ACQUIRE);
+    while((t & 0xFF) < (t >> 8 & 0xFF))
+        if(__atomic_compare_exchange_n(&team.ticket, &t, t + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (s32)(t & 0xFF);
+    return -1;
+}
+
+static void helperMain(void *arg)
+{
+    u32 me = (u32)arg, image = 0;
+    setupThreadVars();
+    for(;;)
+    {
+        svcWaitSynchronization(team.start[me], -1LL);
+        if(team.quit)
+            break;
+        for(s32 i; (i = teamTake()) >= 0;)
+        {
+            if(image != team.image) // this core may still cache lines of the image before
+            {
+                image = team.image;
+                if(!team.fbFromCpu)
+                    invalidateCapture((u8 *)team.fb, team.fbSize);
+            }
+            team.job(team.arg, (u32)i);
+            if(__atomic_sub_fetch(&team.left, 1, __ATOMIC_ACQ_REL) == 0)
+                svcSignalEvent(team.finished);
+        }
+    }
+    svcExitThread();
+}
+
+// CodecEnv.run, on encoder 0
+static void teamRun(void *user, void (*job)(void *, uint32_t), void *arg, uint32_t n)
+{
+    (void)user;
+    if(n == 0)
+        return;
+    team.job = job;
+    team.arg = arg;
+    __atomic_store_n(&team.left, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&team.ticket, ++team.run << 16 | n << 8, __ATOMIC_RELEASE);
+    for(u32 i = 0; i < team.numHelpers && i + 1 < n; i++)
+        svcSignalEvent(team.start[i]);
+    for(s32 i; (i = teamTake()) >= 0;)
+    {
+        job(arg, (u32)i);
+        __atomic_sub_fetch(&team.left, 1, __ATOMIC_ACQ_REL);
+    }
+    if(__atomic_load_n(&team.left, __ATOMIC_ACQUIRE) == 0)
+        return;
+    // A helper that has not started yet is not waited for: its jobs were done here. One that has
+    // may have lost its core to the game in the middle: after 15 ms it goes before the game once.
+    u64 t0 = svcGetSystemTick();
+    bool boosted = false;
+    while(__atomic_load_n(&team.left, __ATOMIC_ACQUIRE) != 0)
+    {
+        if(svcWaitSynchronization(team.finished, 15 * 1000 * 1000LL) != 0 && !boosted)
+        {
+            s32 prio = 60;
+            svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+            for(u32 i = 0; i < team.numHelpers; i++)
+                svcSetThreadPriority(team.thread[i], prio);
+            boosted = true;
+            core0Boosts++;
+        }
+    }
+    for(u32 i = 0; boosted && i < team.numHelpers; i++)
+        svcSetThreadPriority(team.thread[i], 63);
+    team.frameWait += svcGetSystemTick() - t0;
+}
+
+static void stopTeam(void)
+{
+    if(team.mem == NULL)
+        return;
+    team.quit = true;
+    for(u32 i = 0; i < team.numHelpers; i++)
+    {
+        svcSetThreadPriority(team.thread[i], 60); // it must get to run to end
+        svcSignalEvent(team.start[i]);
+        svcWaitSynchronization(team.thread[i], -1LL);
+        svcCloseHandle(team.thread[i]);
+        svcCloseHandle(team.start[i]);
+    }
+    if(team.finished != 0)
+        svcCloseHandle(team.finished);
+    u32 tmp;
+    svcControlMemory(&tmp, (u32)team.mem, 0, team.size, MEMOP_FREE, 0);
+    memset(&team, 0, sizeof(team));
+}
+
+static bool core0Wanted(void)
+{
+    return useCore0 && svcGetSystemTick() >= core0Retry;
+}
+
+// Before the encoder's thread. False: no memory
+static bool startTeam(bool allowHelpers)
+{
+    s32 cores[NUM_HELPERS];
+    u32 wanted = 0;
+    if(allowHelpers && core2Mode && !core2Broken)
+    {
+        scanCore2(true);
+        lastCore2Check = svcGetSystemTick();
+        if(core2Free)
+            cores[wanted++] = 2;
+    }
+    if(allowHelpers && core0Wanted())
+        cores[wanted++] = 0;
+
+    u32 workSize[2] = { 0, 0 }, stacks = wanted * HELPER_STACK, size = stacks;
+    for(u32 s = 0; s < 2; s++)
+    {
+        const Codec *codec = (streamScreens & (s ? 1 : 2)) ? codecs[screenCodec[s]] : NULL;
+        if(codec != NULL)
+            workSize[s] = ((u32)codec->workSize(SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, wanted + 1) + 31) & ~31u;
+        size += workSize[s];
+    }
+    size = (size + 0xFFF) & ~0xFFFu;
+    if(size > BUFFERS_STRIDE)
+        return false;
+    Result res = -1;
+    u32 addr = 0;
+    for(u32 region = 0; region < 2 && R_FAILED(res); region++)
+    {
+        if(region == 0 && regionFree(3) < (s64)size + CAPTURE_BUF_SIZE + NUM_SLOTS * SLOT_BUF_SIZE + BASE_RESERVE)
+            continue; // the encoder's buffers come after this
+        res = svcControlMemoryEx(&addr, TEAM_ADDR, 0, size,
+                                 MEMOP_ALLOC | (region == 0 ? MEMOP_REGION_BASE : MEMOP_REGION_SYSTEM),
+                                 MEMPERM_READ | MEMPERM_WRITE, true);
+    }
+    if(R_FAILED(res))
+        return false;
+    memset(&team, 0, sizeof(team));
+    team.mem = (u8 *)addr;
+    team.size = size;
+
+    bool ok = R_SUCCEEDED(svcCreateEvent(&team.finished, RESET_ONESHOT));
+    for(u32 i = 0; ok && i < wanted; i++)
+    {
+        u32 n = team.numHelpers;
+        if(R_FAILED(svcCreateEvent(&team.start[n], RESET_ONESHOT)))
+            break;
+        if(R_FAILED(svcCreateThread(&team.thread[n], helperMain, n, (u32 *)(team.mem + (n + 1) * HELPER_STACK), 63, cores[i])))
+        {
+            svcCloseHandle(team.start[n]);
+            continue;
+        }
+        team.core[n] = cores[i];
+        team.hasCore0 = team.hasCore0 || cores[i] == 0;
+        team.hasCore2 = team.hasCore2 || cores[i] == 2;
+        team.numHelpers++;
+    }
+    team.env = (CodecEnv){ team.numHelpers + 1, teamRun, NULL };
+    u8 *work = team.mem + stacks;
+    for(u32 s = 0; ok && s < 2; s++)
+    {
+        if(workSize[s] == 0)
+            continue;
+        ok = codecs[screenCodec[s]]->init(work, workSize[s], SCREEN_HEIGHT, s ? TOP_WIDTH : BOTTOM_WIDTH, &team.env);
+        team.codec[s] = codecs[screenCodec[s]];
+        team.work[s] = work;
+        work += workSize[s];
+    }
+    if(!ok)
+        stopTeam();
+    return ok;
+}
+
+// A captured image of unit u (a whole screen), claimed. True: the slot has a frame to send.
+// sameSample: the sparse hash is the one of the image before.
+static bool codecFrame(Encoder *e, FrameSlot *slot, u32 u, const Capture *c, u64 t0, u64 t1, bool sameSample)
+{
+    u32 s = u != 0, numMcus = MCUS_X * (c->ci.columns / 16);
+    ScreenState *st = &screenState[u];
+    const Codec *codec = team.codec[s];
+    bool h264 = codec == &codecH264;
+    u32 generation = keyGeneration;
+    bool key = st->numMcus != numMcus || st->format != c->ci.format || st->keyGen != generation;
+    // Still for 500 ms: once more at the set quality. H.264 improves the blocks that were coded
+    // with less, JPEG+ needs a key frame for that
+    bool refine = !key && sameSample && st->stillQuality < maxQuality[s] && t1 - st->changedAt >= REFRESH_TICKS;
+    bool sendKey = key || (refine && !h264);
+    u32 kind = sendKey ? BUDGET_FULL : BUDGET_CODEC;
+    bool budgeted = autoQuality == 2 && !refine;
+    int q = refine ? maxQuality[s] : budgeted ? budgetQuality(u, false, c->image, kind, numMcus) : streamQuality[s];
+
+    team.fb = c->dst;
+    team.fbSize = c->size;
+    team.fbFromCpu = *captureDirtyFlag(c->dst);
+    team.frameWait = 0;
+    __atomic_add_fetch(&team.image, 1, __ATOMIC_RELEASE);
+    const CodecFrame frame = { c->dst, c->ci.format, c->ci.stride, SCREEN_HEIGHT, c->ci.columns };
+    u32 size = (u32)codec->encode(team.work[s], &frame, q, sendKey, slot->data, SLOT_DATA_CAP);
+    u64 t2 = svcGetSystemTick();
+
+    team.frames++;
+    team.waitTicks += team.frameWait;
+    if(team.hasCore0) // often late: the game needs its core
+    {
+        if(team.frameWait > SYSCLOCK_ARM11 / 1000 * 6)
+            team.slow += 3;
+        else if(team.slow > 0)
+            team.slow--;
+        if(team.slow >= 30)
+            team.core0Busy = true;
+    }
+
+    if(size == 0) // did not fit: a key frame with less quality
+    {
+        st->numMcus = 0;
+        if(refine)
+            st->changedAt = t1;
+        else if(budgeted)
+        {
+            budgetFrame(u, kind, numMcus, q, SLOT_DATA_CAP * 2);
+            __atomic_store_n(&budget.topQ, 0, __ATOMIC_RELAXED);
+        }
+        else
+            streamQuality[s] = (u8)(q > 15 ? q - 10 : 5);
+        releaseScreen(u);
+        return false;
+    }
+
+    // Did anything change? H.264: a few bytes per slice if not
+    bool unchanged = !sendKey && (h264 ? size <= 16 * team.env.cores : size == 1);
+    if(sendKey || (h264 && !unchanged))
+        st->stillQuality = (u8)q;
+    else if(h264 ? q > st->stillQuality : !unchanged && q < st->stillQuality)
+        st->stillQuality = (u8)q;
+    if(!unchanged && !refine)
+        st->changedAt = t1;
+    st->numMcus = numMcus;
+    st->format = c->ci.format;
+    st->keyGen = generation;
+    budgetFrame(u, kind, numMcus, q, size);
+    st->settleAt = st->inPlace ? t1 + SYSCLOCK_ARM11 / 125 : 0;
+    st->inPlace = false;
+    if(unchanged && !h264) // the client needs nothing (but every packet of H.264: they are numbered)
+    {
+        st->lastVerified = t1;
+        streamerDiag.framesSkipped++;
+        releaseScreen(u);
+        svcSleepThread(1 * 1000 * 1000LL);
+        return false;
+    }
+    st->lastProduced = t1;
+    st->producer = (s32)(e - encoders);
+    __atomic_add_fetch(&st->unsent, 1, __ATOMIC_RELEASE);
+    releaseScreen(u);
+
+    slot->size = size;
+    slot->screen = (u8)s;
+    slot->unit = (u8)u;
+    slot->part = slot->complete = slot->delta = false;
+    slot->partRow = slot->partRows = 0;
+    slot->codec = screenCodec[s];
+    slot->key = h264 ? slot->data[4] == 0x67 : sendKey; // (H.264 may have needed a second try, as a key frame)
+    slot->seq = c->seq;
+    slot->shownMs = c->shownMs;
+    slot->quality = (u8)q;
+    slot->captureUs = ticksToUs(t1 - t0);
+    slot->encodeUs = ticksToUs(t2 - t1);
+    slot->order = __atomic_fetch_add(&slotOrder, 1, __ATOMIC_ACQ_REL);
+    streamerDiag.lastCaptureUs = slot->captureUs;
+    streamerDiag.lastEncodeUs = slot->encodeUs;
+    streamerDiag.framesEncoded++;
+    e->framesEncoded++;
+    return true;
 }
 
 static void encoderMain(void *arg)
@@ -1419,9 +1782,15 @@ static void encoderMain(void *arg)
             hwLeave(); // from here on only our own memory
             CaptureInfo ci = c.ci;
             u8 *img = c.dst;
+            u32 sampleBefore = st->lastSample;
             if(!legacyPipeline)
                 st->lastSample = sampleHash(img, ci.stride * ci.columns); // also warms the cache
             u64 t1 = svcGetSystemTick();
+            if(team.codec[s] != NULL)
+            {
+                produced = codecFrame(e, slot, (u32)u, &c, t0, t1, st->lastSample == sampleBefore);
+                continue;
+            }
 
             u32 h = 0;
             u64 th = t1;
@@ -1455,7 +1824,7 @@ static void encoderMain(void *arg)
                     }
                     if(nChanged == 0 && !still)
                     {
-                        budgetFrame((u32)u, true, 0, 85, 0);
+                        budgetFrame((u32)u, BUDGET_DELTA, 0, 85, 0);
                         st->predictFull = false;
                         streamerDiag.framesSkipped++;
                         if(paired && partUnchanged((u32)u))
@@ -1548,7 +1917,7 @@ static void encoderMain(void *arg)
                         // Without this, a still screen of an app that keeps flipping was
                         // encoded in full and dropped again at every flip
                         st->predictFull = false;
-                        budgetFrame((u32)u, false, 0, 85, 0);
+                        budgetFrame((u32)u, BUDGET_FULL, 0, 85, 0);
                         streamerDiag.framesSkipped++;
                         if(paired && partUnchanged((u32)u))
                             goto emptyPart;
@@ -1639,6 +2008,7 @@ static void encoderMain(void *arg)
             slot->order = __atomic_fetch_add(&slotOrder, 1, __ATOMIC_ACQ_REL);
             slot->encodeUs = ticksToUs(t2 - th);
             slot->delta = delta;
+            slot->codec = 0;
             streamerDiag.lastCaptureUs = slot->captureUs;
             streamerDiag.lastEncodeUs = slot->encodeUs;
             streamerDiag.framesEncoded++;
@@ -1936,6 +2306,7 @@ static void stopEncoders(void)
         encoders[i].run = false;
     for(u32 i = 0; i < NUM_ENCODERS; i++)
         stopEncoderThread(i);
+    stopTeam();
     topPair.buf = NULL;
     for(u32 i = 0; i < NUM_ENCODERS; i++)
         freeEncoderBuffers(i);
@@ -1955,7 +2326,14 @@ static bool startEncoders(u32 firstCore, bool allowDual)
     // only on core 2: on core 1 it would compete with the network stack)
     bool both = (streamScreens & 3) == 3;
     bool topSplit = (streamScreens & 3) == 1 && splitAllowed && !legacyPipeline;
-    bool dual = allowDual && isNew3DS && (both || topSplit);
+    // Other codecs split every image between the cores instead: one encoder, with helpers
+    bool coded = deltaFrames && !legacyPipeline && (((streamScreens & 1) && screenCodec[1]) || ((streamScreens & 2) && screenCodec[0]));
+    if(coded && !startTeam(allowDual && isNew3DS))
+    {
+        logPrintf("codecs: no memory, using JPEG");
+        coded = false;
+    }
+    bool dual = allowDual && isNew3DS && (both || topSplit) && !coded;
     if(!isNew3DS && firstCore < NUM_ENCODER_CORES - 1)
         firstCore = NUM_ENCODER_CORES - 1;
 
@@ -1984,6 +2362,8 @@ static bool startEncoders(u32 firstCore, bool allowDual)
     encoderCoreIdx = i;
     streamerDiag.encoderCore = encoderCores[i];
     numEncoders = 1;
+    if(coded)
+        dualPlanned = allowDual && isNew3DS;
 
     // Dual mode only pays off if encoder 0 got core 3: encoder 1 takes core 2
     // if nothing else uses it, else core 1
@@ -2128,6 +2508,8 @@ static u32 boostPrevMask;
 static Result boostRes, boostLockRes;
 
 static bool boostWanted;
+static u32 clockFront;         // the last restoreClock: program in front (NS_APPID)
+static s32 clockRestored = -1; // and the clock it got, -1: unknown, the one from before the boost
 static LightLock boostLock = 1; // unlocked. Session and notification threads
 
 static void applyCpuBoost(void)
@@ -2157,10 +2539,103 @@ static void applyCpuBoost(void)
     LightLock_Unlock(&boostLock);
 }
 
+// The program in front: an NS_APPID, or 0 if unknown. Asked directly, since
+// aptInit would register us as an applet. The lock is the one all APT users share.
+static u32 frontAppId(void)
+{
+    Handle apt, lock = 0;
+    if(R_FAILED(srvGetServiceHandle(&apt, "APT:U")))
+        return 0;
+    u32 id = 0;
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(0x1, 1, 0); // GetLockHandle
+    cmdbuf[1] = 0;
+    if(R_SUCCEEDED(svcSendSyncRequest(apt)) && R_SUCCEEDED((Result)cmdbuf[1]))
+        lock = cmdbuf[5];
+    if(lock != 0 && svcWaitSynchronization(lock, 500 * 1000 * 1000LL) == 0)
+    {
+        cmdbuf[0] = IPC_MakeHeader(0x5, 1, 0); // GetAppletManInfo
+        cmdbuf[1] = (u32)APTPOS_NONE;
+        if(R_SUCCEEDED(svcSendSyncRequest(apt)) && R_SUCCEEDED((Result)cmdbuf[1]))
+            id = cmdbuf[5];
+        svcReleaseMutex(lock);
+    }
+    if(lock != 0)
+        svcCloseHandle(lock);
+    svcCloseHandle(apt);
+    return id;
+}
+
+#define LUMA_NEWCPU 4 // position in Luma's options with several choices
+
+// The clock and L2 cache (as for KernelSetState(10)) that the application
+// asks for in its extended header, or -1 if unknown
+static s32 applicationClock(void)
+{
+    s32 n = 0, mask = -1;
+    u32 pids[64];
+    s64 tid = 0;
+    if(R_FAILED(svcGetProcessList(&n, pids, 64)))
+        return -1;
+    for(s32 i = 0; i < n; i++)
+    {
+        Handle ph;
+        s64 id = 0;
+        if(R_FAILED(svcOpenProcess(&ph, pids[i])))
+            continue;
+        if(svcWaitSynchronization(ph, 0) != 0) // not exited
+            svcGetProcessInfo(&id, ph, 0x10001);
+        svcCloseHandle(ph);
+        if((u32)(id >> 32) == 0x00040000)
+            tid = id;
+    }
+    if(tid == 0 || R_FAILED(pmAppInit()))
+        return -1;
+    static const FS_MediaType media[] = { MEDIATYPE_SD, MEDIATYPE_GAME_CARD, MEDIATYPE_NAND };
+    for(u32 i = 0; i < 3 && mask < 0; i++)
+    {
+        const FS_ProgramInfo info = { .programId = (u64)tid, .mediaType = media[i] };
+        ExHeader_Arm11CoreInfo core;
+        ExHeader_SystemInfoFlags flags;
+        if(R_SUCCEEDED(PMAPP_GetTitleExheaderFlags(&core, &flags, &info)))
+            mask = (core.use_cpu_clockrate_804MHz ? 1 : 0) | (core.enable_l2c ? 2 : 0);
+    }
+    pmAppExit();
+    // Luma's option "New 3DS CPU" adds clock and/or L2 cache for all applications
+    s64 lumaOptions = 0;
+    if(mask >= 0 && svcGetSystemInfo(&lumaOptions, 0x10000, 4) == 0)
+        mask |= (s32)(lumaOptions >> (2 * LUMA_NEWCPU)) & 3;
+    return mask;
+}
+
+// After the boost: the system sets the clock whenever another program comes to
+// the front (old games 268 MHz, the HOME menu 804 MHz with L2 cache), but our
+// lock hid that. The value from before the boost is only right if the same
+// program is still in front.
+static void restoreClock(void)
+{
+    for(u32 i = 0; i < 3; i++)
+    {
+        u32 front = frontAppId();
+        // Library applets (0x4xx: keyboard, error message...) belong to the application
+        s32 mask = front == 0 ? -1 : front == APPID_APPLICATION || front >= 0x400 ? applicationClock() : 3;
+        clockFront = front;
+        clockRestored = mask;
+        if(mask < 0)
+            return;
+        svcKernelSetState(10, (u32)mask);
+        if(frontAppId() == front)
+            return; // later changes are the system's again
+    }
+}
+
 static void cpuBoost(bool on)
 {
+    bool restore = !on && boostWanted && isNew3DS;
     boostWanted = on;
     applyCpuBoost();
+    if(restore && !hwPaused && !serverOff()) // pm waits for us when the server is stopped: no questions to it
+        restoreClock();
 }
 
 static bool sendAll(int fd, const void *buf, u32 len)
@@ -2289,11 +2764,13 @@ static bool sendCounted(int fd, const void *buf, u32 len)
 
 static bool sendFrameTcp(Session *s, const FrameSlot *slot)
 {
-    u16 part = slot->part ? (u16)(slot->partRow | slot->partRows << 8) : 0;
+    u16 part = slot->part ? (u16)(slot->partRow | slot->partRows << 8) : slot->codec;
+    u16 count = slot->codec ? slot->key : slot->part ? slot->seq : 1;
+    u8 type = slot->codec ? 0x44 : slot->delta ? 0x40 : 0x38;
     if(sendMerge || s->ctrl == webSocketFd)
     {
         u8 *h = slot->data - 24; // SLOT_HEADROOM in front of the data
-        putHeader(h, slot->delta ? 0x40 : 0x38, slot, part, slot->part ? slot->seq : 1);
+        putHeader(h, type, slot, part, count);
         if(s->ctrl == webSocketFd)
         {
             u8 web[WEB_HEADER_MAX];
@@ -2304,7 +2781,7 @@ static bool sendFrameTcp(Session *s, const FrameSlot *slot)
         return sendCounted(s->ctrl, h, slot->size + 24);
     }
     u8 h[24];
-    putHeader(h, slot->delta ? 0x40 : 0x38, slot, part, slot->part ? slot->seq : 1);
+    putHeader(h, type, slot, part, count);
     return sendCounted(s->ctrl, h, sizeof(h)) && sendCounted(s->ctrl, slot->data, slot->size);
 }
 
@@ -2456,6 +2933,7 @@ static bool startStreaming(Session *s, u8 screens, u8 quality, u8 transport, u16
     budgetReset();
     linkRateSample(0, 0, true);
     chromaQualityMax = 0; // per stream, like the quality (0x33 after the start)
+    core0Retry = core0Pause = 0;
     bottomMinFps = 0;
     preferBottom = false;
     maxFps[0] = maxFps[1] = 0;
@@ -2513,8 +2991,9 @@ static int appendProfile(char *text, int n, int cap)
     s64 clk = 0, l2 = 0;
     svcGetSystemInfo(&clk, 0x10001, 0);
     svcGetSystemInfo(&l2, 0x10001, 2);
-    n += snprintf(text + n, (size_t)(cap - n), " cpuMHz=%ld l2=%ld boost=%d boostRes=%08lX lockRes=%08lX",
-                  (long)clk, (long)l2, (int)boostActive, (unsigned long)boostRes, (unsigned long)boostLockRes);
+    n += snprintf(text + n, (size_t)(cap - n), " cpuMHz=%ld l2=%ld boost=%d boostRes=%08lX lockRes=%08lX clockFront=%lX clockRestored=%ld",
+                  (long)clk, (long)l2, (int)boostActive, (unsigned long)boostRes, (unsigned long)boostLockRes,
+                  (unsigned long)clockFront, (long)clockRestored);
     if(n >= cap)
         return n;
     // Memory (KB) that the Internet Browser and other applets need, too
@@ -2547,7 +3026,7 @@ static void sendInfo(Session *s)
     while(!hwEnter())
         svcSleepThread(10 * 1000 * 1000LL);
     u64 streamTicks = (statEndTick ? statEndTick : svcGetSystemTick()) - statStartTick;
-    char text[2800];
+    char text[3000];
     int n = snprintf(text, sizeof(text),
         "new3ds=%d encoders=%lu listenSndbuf=%lu listenSndbufRes=%ld cores=%ld,%ld tcpSndbuf=%d tcpRcvbuf=%d udpSndbuf=%d sndbufSetting=%lu "
         "topFmt=%lu topStride=%lu botFmt=%lu botStride=%lu encoded=%lu sent=%lu skipped=%lu "
@@ -2596,7 +3075,8 @@ static void sendInfo(Session *s)
             " meterCore=%d meterMs=%lu meterIdlePermille=%ld meterBatchUs10=%lu"
             " audioMode=%u audioFrames=%lu audioMissed=%lu audioTorn=%lu audioDropped=%lu dspBank2=%02X dspBank6=%02X dspOutput=%X,%X dspHeadphones=%X,%X audioForced=%lu"
             " remoteInput=%d remoteInputRes=%08lX pairedCapture=%d l2id=%08lX l2ctrl=%lX l2aux=%08lX l2tag=%lX l2data=%lX l2prefetch=%08lX invalidates=%lu invalidateUs=%lu"
-            " linkRate=%lu budgetCredit=%ld maxFpsTop=%u maxFpsBottom=%u keepAlive=%d chromaQualityMax=%u dmaMode=%u splitTop=%d splitAllowed=%d core2Mode=%u core2Free=%d core2Foreign=%lu core2ForeignPid=%lu core2Broken=%d core2Scans=%lu core2ScanUs=%lu core2FullScanUs=%lu "
+            " codecTop=%u codecBottom=%u codecCores=%lu codecMemKB=%lu codecWaitUs=%lu core0=%d core0Drops=%lu core0Boosts=%lu"
+            " linkRate=%lu budgetCredit=%ld budgetShare=%lu maxFpsTop=%u maxFpsBottom=%u keepAlive=%d chromaQualityMax=%u dmaMode=%u splitTop=%d splitAllowed=%d core2Mode=%u core2Free=%d core2Foreign=%lu core2ForeignPid=%lu core2Broken=%d core2Scans=%lu core2ScanUs=%lu core2FullScanUs=%lu "
             "core2Switches=%lu appPid=%lu appAffinity=%X gameHandleOpen=%d gameHandleDrops=%lu"
             " wifiSamples=%lu wifiClkOnPct=%lu wifiBus1bitPct=%lu wifiData32Pct=%lu wifiClk=%04X wifiClkOr=%04X "
             "wifiClkAnd=%04X wifiOpt=%04X wifiBlkLen=%u wifiDataCtl=%04X wifiCtl32=%04X wifiBlkLen32=%u",
@@ -2609,7 +3089,9 @@ static void sendInfo(Session *s)
             (unsigned long)(isNew3DS ? L2C_REG(0x104) : 0), (unsigned long)(isNew3DS ? L2C_REG(0x108) : 0),
             (unsigned long)(isNew3DS ? L2C_REG(0x10C) : 0), (unsigned long)(isNew3DS ? L2C_REG(0xF60) : 0),
             (unsigned long)invalidateCount, (unsigned long)(invalidateCount ? ticksToUs(invalidateTicks) / invalidateCount : 0),
-            (unsigned long)linkRate, (long)budget.credit, (unsigned)maxFps[1], (unsigned)maxFps[0], (int)keepAlive, (unsigned)chromaQualityMax, (unsigned)dmaMode, (int)splitTop, (int)splitAllowed, (unsigned)core2Mode, (int)core2Free, (unsigned long)core2Foreign, (unsigned long)core2ForeignPid, (int)core2Broken,
+            (unsigned)screenCodec[1], (unsigned)screenCodec[0], (unsigned long)(team.mem ? team.env.cores : 0), (unsigned long)team.size >> 10,
+            (unsigned long)(team.frames ? ticksToUs(team.waitTicks) / team.frames : 0), (int)team.hasCore0, (unsigned long)core0Drops, (unsigned long)core0Boosts,
+            (unsigned long)linkRate, (long)budget.credit, (unsigned long)budget.share, (unsigned)maxFps[1], (unsigned)maxFps[0], (int)keepAlive, (unsigned)chromaQualityMax, (unsigned)dmaMode, (int)splitTop, (int)splitAllowed, (unsigned)core2Mode, (int)core2Free, (unsigned long)core2Foreign, (unsigned long)core2ForeignPid, (int)core2Broken,
             (unsigned long)core2Scans, (unsigned long)core2ScanUs, (unsigned long)core2FullScanUs, (unsigned long)core2Switches,
             (unsigned long)appPid, (unsigned)appAffinityMask, (int)(gameHandle != 0), (unsigned long)gameHandleDrops,
             (unsigned long)wifiSamples, (unsigned long)(wifiSamples ? wifiClkOn * 100 / wifiSamples : 0),
@@ -2785,6 +3267,10 @@ static void startMeter(s8 core, u32 ms)
         meterIdlePermille = 0xFFFFFFFE; // creation failed
     }
 }
+
+#ifdef CODEC_BENCH
+#include "../bench/bench.inc.h"
+#endif
 
 // Raw throughput tests: measure what the link can do, independent of encoding
 static bool tcpThroughputTest(Session *s, u8 mib)
@@ -3023,6 +3509,28 @@ static bool handleCommand(Session *s, u8 op)
             }
             audioMode = a[0];
             return true;
+        case 0x38: // codec of each screen
+            if(!recvAll(s->ctrl, a, 3))
+                return false;
+        {
+            u8 top = a[0] < NUM_CODECS ? a[0] : 0, bottom = a[1] < NUM_CODECS ? a[1] : 0;
+            bool core0 = (a[2] & 1) != 0;
+            bool same = top == screenCodec[1] && bottom == screenCodec[0] && core0 == useCore0;
+            screenCodec[1] = top;
+            screenCodec[0] = bottom;
+            useCore0 = core0;
+            if(s->streaming && !same)
+            {
+                keyGeneration++;
+                budgetReset();
+                if(!startEncoders(0, !singleEncoder))
+                    s->streaming = false;
+                s->nextEncoder = 0;
+                s->encoderStartTick = svcGetSystemTick();
+                adaptStream(true);
+            }
+            return true;
+        }
         case 0x32: // idle meter: core8 ms16
             if(!recvAll(s->ctrl, a, 3))
                 return false;
@@ -3033,6 +3541,13 @@ static bool handleCommand(Session *s, u8 op)
                 return false;
             stopStreaming(s);
             return runBench(s, (s8)a[0]);
+#ifdef CODEC_BENCH
+        case 0x70: // codec comparison, see bench.inc.h
+        {
+            u8 p[8];
+            return recvAll(s->ctrl, p, sizeof(p)) && runCodecBench(s, p);
+        }
+#endif
         case 0x30:
         {
             if(!recvAll(s->ctrl, a, 4))
@@ -3169,8 +3684,9 @@ static void checkCore2(Session *s)
     if(now - lastCore2Check < SYSCLOCK_ARM11)
         return;
     lastCore2Check = now;
-    bool onCore2 = numEncoders == 2 && encoders[1].core == 2;
-    if(onCore2 && encoders[1].loops == 0 && now - s->encoderStartTick > 3 * (u64)SYSCLOCK_ARM11)
+    bool coded = team.mem != NULL;
+    bool onCore2 = coded ? team.hasCore2 : numEncoders == 2 && encoders[1].core == 2;
+    if(onCore2 && !coded && encoders[1].loops == 0 && now - s->encoderStartTick > 3 * (u64)SYSCLOCK_ARM11)
     {
         logPrintf("watchdog: no frame from encoder 1 on core 2");
         core2Broken = true;
@@ -3181,7 +3697,18 @@ static void checkCore2(Session *s)
         scanCore2(false);
         want = core2Free;
     }
-    if(want == onCore2)
+    bool core0Changes = false;
+    if(coded)
+    {
+        if(team.core0Busy && team.hasCore0)
+        {
+            core0Pause = core0Pause == 0 ? 10 : (core0Pause < 160 ? core0Pause * 2 : 160);
+            core0Retry = now + core0Pause * (u64)SYSCLOCK_ARM11;
+            core0Drops++;
+        }
+        core0Changes = core0Wanted() != team.hasCore0;
+    }
+    if(want == onCore2 && !core0Changes)
         return;
     logPrintf("encoder 1: moving to core %d (%lu other threads on core 2)", want ? 2 : 1, (unsigned long)core2Foreign);
     core2Switches++;
@@ -3412,6 +3939,7 @@ static void streamerSession(int ctrl, const struct sockaddr_in *peer)
     applySndbuf(ctrl);
 
     Session s = { .ctrl = ctrl, .peer = *peer, .udp = -1 };
+    screenCodec[0] = screenCodec[1] = 0;
     u32 generation = wakeGeneration;
     u64 lastDiscovery = 0;
     for(;;)

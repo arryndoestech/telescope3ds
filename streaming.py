@@ -52,7 +52,10 @@ Sound (default; --no-audio or key M turns it off): the mix of the console's soun
 compressed to about 35 KB/s. Old sound hardware that a few
 programs use directly (CSND) is not in it.
 
-Needs pygame (pygame-ce is recommended).
+Image format, for each screen (--top-codec, --bottom-codec or the settings): jpeg, jpeg+ (smaller, and faster
+for the console) or h264 (by far the smallest for 3D games and moving maps, but more work for the console).
+
+Needs pygame (pygame-ce is recommended), and for h264 also PyAV: pip install av
 """
 import argparse, array, collections, ctypes, io, ipaddress, os, re, select, socket, struct, sys, threading, time
 
@@ -70,6 +73,9 @@ Advanced (--expert). The options work without --expert, too, but its settings an
   streaming.py --no-split              # never split the top screen between two encoders
   streaming.py --udp                   # frames over UDP (lossy)
   streaming.py --bench                 # headless: link + streaming benchmarks
+
+With jpeg+ and h264 the console splits every image between its cores 3, 2 (while it is free) and 0 (in the
+time that the game leaves; --no-core0: never). They need TCP and changed blocks (not --udp, --no-delta).
 
 The console pushes JPEG frames (see the protocol description at the top of
 module/source/streamer.c), over TCP by default or over UDP. By default (TCP) it sends only the
@@ -97,7 +103,8 @@ FRAME_HDR = struct.Struct("<BBBBIHHIII")  # 0x13, type, screen, q, frameNo, idx,
 SNDBUF_STEPS = [0, 16, 32, 48, 64]  # KiB, 0 = socket's default (8); the console refuses >= 96
 
 
-FPS_STEPS = [5, 10, 15, 20, 25, 30, 60]  # 5 and 25 are not exact fractions of the console's 60 Hz: slightly uneven
+# Only 10, 15, 20, 30 and 60 divide the console's 60 Hz evenly, the others are slightly uneven
+FPS_STEPS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60]
 
 # Remote control: bits of the HID button register, of the C-stick/ZL/ZR word
 PAD_BITS = {"A": 0, "B": 1, "SELECT": 2, "START": 3, "RIGHT": 4, "LEFT": 5, "UP": 6, "DOWN": 7,
@@ -232,6 +239,82 @@ def find_console():
     return free[0]
 
 
+CODECS = ["jpeg", "jpeg+", "h264"]  # as in the protocol (0x38)
+
+
+class JpegPlus:
+    """Decoder of JPEG+ (module/codecs/jpegplus.c): JPEGs without their headers, and a map of the blocks
+    that changed. Returns (JPEG or None, None: the whole image or [(to x, to y, from x, from y)])."""
+
+    def __init__(self, height):
+        self.height, self.tables = height, [{}, {}]
+
+    def decode(self, d):
+        if d[0] == 0:
+            return None, []
+        kind, flags, row, rows, restart, key = struct.unpack_from("<BBBBHB", d)
+        at, packed = 8, flags & 1
+        if key:
+            self.tables = [{}, {}]
+        tables = self.tables[packed]
+        for bit, name in ((4, "dqt"), (8, "dht")):
+            if flags & bit:
+                size = 2 + int.from_bytes(d[at + 2:at + 4], "big")
+                tables[name] = d[at:at + size]
+                at += size
+        blocks, n = None, 15 * self.height // 16
+        if kind == 2:
+            modes = bytearray()
+            if flags & 64:
+                raise ValueError("JPEG+: unknown block")
+            if flags & 16:  # run-length coded
+                while len(modes) < n:
+                    modes += bytes([d[at] >> 6]) * ((d[at] & 63) + 1)
+                    at += 1
+            else:
+                modes += bytes(d[at + (i >> 2)] >> (i & 3) * 2 & 3 for i in range(n))
+                at += (n + 3) // 4
+            blocks = []
+            for i, mode in enumerate(modes):
+                if mode == 2:
+                    k, x, y = len(blocks), i % 15 * 16, i // 15 * 16
+                    blocks.append((x, y, k % 15 * 16, k // 15 * 16) if packed else (x, y, x, y - row * 16))
+                elif mode:
+                    raise ValueError("JPEG+: unknown block")
+        if not flags & 2:
+            return None, blocks
+        jpeg = b"\xff\xd8" + tables["dqt"] + tables["dht"] + struct.pack(
+            ">HHBHHB9B", 0xFFC0, 17, 8, self.height if kind == 1 else rows * 16, 240, 3,
+            1, 0x11 if packed else 0x22, 0, 2, 0x11, 1, 3, 0x11, 1)
+        if restart:
+            jpeg += struct.pack(">HHH", 0xFFDD, 4, restart)
+        return jpeg + bytes([0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]) + d[at:] + b"\xff\xd9", blocks
+
+
+class H264:
+    """Decoder of H.264, by PyAV (FFmpeg). Every packet gives its image at once."""
+
+    def __init__(self):
+        import av
+        self.av = av
+        self.codec = av.CodecContext.create("h264", "r")
+        self.codec.thread_count = 1  # more threads hold images back
+        self.codec.options = {"flags": "low_delay"}
+
+    def decode(self, d):
+        """Returns (width, height, RGB bytes)."""
+        frames = self.codec.decode(self.av.Packet(d))
+        if not frames:
+            raise ValueError("H.264: no image")
+        # Full range BT.601, as in JPEG
+        f = frames[-1].reformat(format="rgb24", src_colorspace="ITU601", dst_colorspace="ITU601", src_color_range="JPEG", dst_color_range="JPEG")
+        plane = f.planes[0]
+        data = bytes(plane)
+        if plane.line_size != 3 * f.width:
+            data = b"".join(data[y * plane.line_size:][:3 * f.width] for y in range(f.height))
+        return f.width, f.height, data
+
+
 class Link:
     """TCP control connection (+ optional UDP frame socket)."""
 
@@ -300,6 +383,10 @@ class Link:
     def set_audio(self, mode):
         """0 off, 1 compressed (IMA ADPCM), 2 PCM; reset by every start."""
         self.send(struct.pack("<BB", 0x36, mode))
+
+    def set_codecs(self, top, bottom, core0=True):
+        """Numbers of CODECS; kept until the connection ends. Older firmware ignores it and sends JPEG."""
+        self.send(struct.pack("<BBBB", 0x38, top, bottom, 1 if core0 else 0))
 
     def set_core2(self, enabled):
         """Both screens: bottom screen encoder on core 2 while nothing else uses it."""
@@ -729,7 +816,7 @@ class Receiver(threading.Thread):
         """Reads one message from the control socket. Returns False at end of stream."""
         rx = self.link._recv_exact
         head = rx(2)
-        if head in (b"\x13\x38", b"\x13\x40"):
+        if head in (b"\x13\x38", b"\x13\x40", b"\x13\x44"):
             hdr = FRAME_HDR.unpack(head + rx(FRAME_HDR.size - 2))
             # captureUs: low 16 bits; high: when the console displayed the image (ms, 0 = unknown)
             hdr = hdr[:8] + (hdr[8] & 0xFFFF,) + hdr[9:] + (hdr[8] >> 16,)
@@ -1186,6 +1273,15 @@ def viewer(args):
     mouse_taken = False     # the pressed mouse button belongs to the panel, it is not the stylus
     show_gear = not args.no_gear
     mouse_moved = 0.0       # when, near the top of the top screen: the gear shows for a while
+    codecs = {1: CODECS.index(args.top_codec), 0: CODECS.index(args.bottom_codec)}
+    try:
+        import av  # noqa: F401
+        have_h264 = True
+    except ImportError:
+        have_h264 = False
+        if 2 in codecs.values():
+            print("H.264 needs PyAV (pip install av): using JPEG+ instead")
+            codecs = {scr: min(c, 1) for scr, c in codecs.items()}
     auto_q = not args.no_auto_quality
     core2 = not args.no_core2
     max_fps = {1: args.top_fps, 0: args.bottom_fps}
@@ -1245,6 +1341,8 @@ def viewer(args):
     # the other part, or an empty one); PART_WAIT only matters with older firmware.
     PART_WAIT = 0.25
     pending = {}  # screen -> [image number, parts received, arrival of the first, header]
+    decoders = {}  # screen -> JpegPlus or H264
+    need_key = set()  # screens that wait for a key frame, after an error
     canvas_lock = threading.Lock()  # canvases/pending: receiver thread and main loop
 
     def render(screen):
@@ -1267,6 +1365,33 @@ def viewer(args):
         with canvas_lock:
             return decode_locked(data, hdr, delta)
 
+    def decode_codec(screen, hdr, data):
+        """A frame of another codec (0x44), always the whole screen. False: nothing to show."""
+        codec, height = hdr[5], 400 if screen else 320
+        if screen in need_key and not hdr[6] & 1:
+            return False
+        kind = H264 if codec == 2 else JpegPlus
+        try:
+            if not isinstance(decoders.get(screen), kind) or hdr[6] & 1 and screen in need_key:
+                decoders[screen] = H264() if codec == 2 else JpegPlus(height)
+            need_key.discard(screen)
+            if codec == 2:
+                w, h, rgb = decoders[screen].decode(data)
+                canvases[screen] = pygame.image.frombuffer(rgb, (w, h), "RGB")
+                return True
+            jpeg, blocks = decoders[screen].decode(data)
+            image = pygame.image.load(io.BytesIO(jpeg), "frame.jpg") if jpeg else None
+            if blocks is None:
+                canvases[screen] = image
+            elif image:
+                canvases[screen].blits([(image, (x, y), (fx, fy, 16, 16)) for x, y, fx, fy in blocks], doreturn=False)
+            return True
+        except Exception as e:  # damaged, or the key frame is missing: PyAV's errors have no common base here
+            print(f"{'top' if screen else 'bottom'} screen: {e}; asking for a new image")
+            need_key.add(screen)
+            link.request_full_frames()
+            return False
+
     def decode_locked(data, hdr, delta):
         screen = hdr[2] & 1
         full_rows = 25 if screen else 20  # 16-pixel rows of the (unrotated) image
@@ -1284,6 +1409,10 @@ def viewer(args):
             shown = render(screen)
             p = None
         canvas = canvases.get(screen)
+        if hdr[1] == 0x44:
+            if decode_codec(screen, hdr, data):
+                return render(screen)
+            return shown
         if delta:
             # Bitmap of the blocks (15 per row), then a JPEG of the set ones, in order
             nblocks = 15 * rows
@@ -1393,6 +1522,9 @@ def viewer(args):
         with canvas_lock:
             canvases.clear()
             pending.clear()
+            decoders.clear()
+            need_key.clear()
+        link.set_codecs(codecs[1], codecs[0], not args.no_core0)
         link.start(screens, quality[1], udp, boost=not args.no_boost, delta=not args.no_delta,
                    bottom_quality=quality[0], single_encoder=args.single_encoder, split=not args.no_split)
         if auto_q:
@@ -1474,6 +1606,9 @@ def viewer(args):
             scr = 1 if what == "top quality" else 0
             quality[scr] = max(5, min(100, quality[scr] + 5 * step if value is None else value))
             link.set_quality(quality[scr], screen=scr)
+        elif what in ("top codec", "bottom codec"):
+            codecs[1 if what == "top codec" else 0] = value
+            link.set_codecs(codecs[1], codecs[0], not args.no_core0)
         elif what == "screens":
             order = [3, 1, 2]
             screens = order[(order.index(screens) + step) % 3] if value is None else value
@@ -1543,6 +1678,8 @@ def viewer(args):
         def limit(what, scr):
             fps = max_fps[scr]
             return steps(what, f"{fps} fps" if fps < 60 else "no limit", fps > FPS_STEPS[0], fps < 60)
+        formats = [(0, "JPEG"), (1, "JPEG+")] + ([(2, "H.264")] if have_h264 else [])
+        format_hint = "H.264: smallest" if have_h264 else "H.264 needs: pip install av"
         q = "max. quality" if auto_q else "quality"
         expert = [
             ("Automatic quality", switch("auto quality", auto_q), "Y", "lowers the quality on slow Wi-Fi"),
@@ -1556,9 +1693,11 @@ def viewer(args):
             ("Sound", switch("sound", audio), "M", "no sound device found" if audio_failed else f"about {131 if audio_mode == 2 else 35} KB/s"),
             ("Volume", slider("volume", volume, 0), "V  Shift+V", "of the sound in this viewer"),
             ("Top: frame rate", limit("top fps", 1), "R  Shift+R", "lower: sharper on slow Wi-Fi"),
-            ("Top: " + q, slider("top quality", quality[1], 5), "T  Shift+T", "of the images (JPEG)"),
+            ("Top: " + q, slider("top quality", quality[1], 5), "T  Shift+T", "of the images"),
+            ("Top: format", choice("top codec", codecs[1], formats), "", format_hint),
             ("Bottom: frame rate", limit("bottom fps", 0), "F  Shift+F", "lower: more room for the top screen"),
-            ("Bottom: " + q, slider("bottom quality", quality[0], 5), "G  Shift+G", "of the images (JPEG)"),
+            ("Bottom: " + q, slider("bottom quality", quality[0], 5), "G  Shift+G", "of the images"),
+            ("Bottom: format", choice("bottom codec", codecs[0], formats), "", format_hint),
             ("Screens", choice("screens", screens, [(3, "both"), (1, "top"), (2, "bottom")]), "X", "which ones to show"),
             ("Layout", choice("layout", arrangement, [("side", "side by side"), ("stacked", "stacked"),
                                                       ("separate", "2 windows")]), "N", "of both screens"),
@@ -1732,7 +1871,8 @@ def viewer(args):
             if max_fps[scr] < 60:
                 txt += f"  max {max_fps[scr]} fps"
             if ent:
-                txt += f"  {h[7]/1024:.0f} KiB  enc {h[9]/1e3:.1f} ms"
+                name = CODECS[h[5]] + " " if h[1] == 0x44 else ""
+                txt += f"  {name}{h[7]/1024:.0f} KiB  enc {h[9]/1e3:.1f} ms"
             return txt
 
         separate = bottom_win is not None
@@ -1839,6 +1979,8 @@ def main():
     p.add_argument("--side-by-side", action="store_true", help=argparse.SUPPRESS)  # the default; kept for old command lines
     p.add_argument("--separate-windows", action="store_true", help="both screens: one window each")
     p.add_argument("--bottom-quality", type=int, default=0, help="JPEG quality of the bottom screen (default: -q)")
+    p.add_argument("--top-codec", choices=CODECS, default="jpeg+", help="image format of the top screen (default jpeg+); h264 needs PyAV (pip install av)")
+    p.add_argument("--bottom-codec", choices=CODECS, default="h264", help="image format of the bottom screen (default h264, without PyAV jpeg+)")
     advanced("--chroma-quality", type=int, default=0,
              help="JPEG quality of the color channels, at most (default: as -q); e.g. 65: ~8%% smaller "
                         "frames, slightly less color detail")
@@ -1864,6 +2006,7 @@ def main():
     advanced("--no-core2", action="store_true",
              help="both screens: keep the bottom screen's encoder on core 1 (by default it uses core 2 "
                         "while no game thread does)")
+    advanced("--no-core0", action="store_true", help="jpeg+ and h264: never encode on core 0, the game's main core")
     advanced("--no-dma", action="store_true",
              help="copy the screens with the CPU instead of DMA from the game's process (diagnostic, slower)")
     advanced("--no-auto-quality", action="store_true",

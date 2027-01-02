@@ -55,6 +55,8 @@ AccessControlInfo:
     # The streamer is a normal pm-launched sysmodule (not a KIP), so sm enforces this list
     - soc:U
     - ptm:sysm # to answer "may the system sleep?"
+    - APT:U    # which program is in front, and
+    - pm:app   # which CPU clock it asks for (after a stream)
   # No FileSystemAccess: the streamer must never touch the SD card.
 
 SystemControlInfo:

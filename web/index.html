@@ -94,7 +94,7 @@ const touchDevice = matchMedia("(pointer: coarse)").matches;
 
 // ---------------------------------------------------------------- Settings
 
-const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, bottomFps: 30, bottomQuality: 85,
+const DEFAULTS = { control: true, swap: false, sound: true, volume: 50, topFps: 60, topQuality: 85, topCodec: 1, bottomFps: 30, bottomQuality: 85, bottomCodec: 2,
   screens: 3, layout: "auto", sizes: 1, sharp: false, smooth: true, auto: true, status: false, pad: touchDevice };
 // Which key (by its place on the keyboard) and which button of a controller is what on the console
 const KEYS = { A: "KeyL", B: "KeyK", X: "KeyI", Y: "KeyJ", L: "KeyQ", R: "KeyE", ZL: "Digit1", ZR: "Digit3", START: "Enter", SELECT: "Backspace", HOME: "Home",
@@ -116,8 +116,11 @@ try {
 } catch { /* damaged or not allowed: defaults */ }
 const save = () => { try { localStorage.telescope = JSON.stringify(set); } catch { /* not allowed */ } };
 
-const FPS = [5, 10, 15, 20, 25, 30, 60];
+const FPS = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
 const fpsChoices = FPS.map(f => [f, f < 60 ? f + " fps" : "no limit"]);
+// As in the protocol (0x38)
+const CODECS = [[0, "JPEG"], [1, "JPEG+"], [2, "H.264"]];
+const CODEC_HINT = "JPEG+: fast, smaller. H.264: smallest, more work for the console";
 // The size of the bottom screen, compared to the top screen
 const SIZES = [[1, "same"], [0.75, "bottom 3/4"], [0.5, "bottom 1/2"], [0.33, "bottom 1/3"], [3, "top 1/3"], [2, "top 1/2"], [1.33, "top 3/4"]];
 const ROWS = [
@@ -134,8 +137,10 @@ const ROWS = [
   ["sizes", "Screen sizes", "the rest of the window goes to the other screen", "B", SIZES],
   ["topFps", "Top: frame rate", "lower: sharper on slow Wi-Fi", "R", fpsChoices],
   ["topQuality", "Top: max. quality", "", "T", [5, 100]],
+  ["topCodec", "Top: format", CODEC_HINT, "", CODECS],
   ["bottomFps", "Bottom: frame rate", "lower: more room for the top screen", "F", fpsChoices],
   ["bottomQuality", "Bottom: max. quality", "", "G", [5, 100]],
+  ["bottomCodec", "Bottom: format", "H.264 is best for moving maps", "", CODECS],
   ["auto", "Automatic quality", "lowers the quality on slow Wi-Fi", "Y"],
   ["smooth", "Smooth motion", "even motion, about 10 ms more delay", "P"],
   ["sharp", "Sharp pixels", "no smoothing when enlarged"],
@@ -191,6 +196,7 @@ function change(key, value) {
     case "bottomFps": send(0x34, 0, value < 60 ? value : 0); break;
     case "topQuality": send(0x29, 1, q(value)); break;
     case "bottomQuality": send(0x29, 0, q(value)); break;
+    case "topCodec": case "bottomCodec": send(0x38, set.topCodec, set.bottomCodec, 1); break;
     case "auto": send(0x2B, value ? 2 : 0, 30); break;
     case "screens": send(0x23, value); break;
     case "smooth": playout = new Playout(); break;
@@ -384,6 +390,549 @@ class Playout {
 }
 let playout = new Playout();
 
+// ---------------------------------------------------------------- Decoders (message 0x44)
+
+// JPEG+ (module/codecs/jpegplus.c): JPEGs without their headers, and a map of the blocks that changed
+class JpegPlus {
+  constructor(height) { this.height = height; this.blocks = 15 * height / 16; this.sets = [{}, {}]; }
+
+  // Returns { jpeg, blocks: null (the whole image) or [x, y, width, from x, from y] in pixels }
+  decode(d) {
+    const kind = d[0], flags = d[1], row = d[2], rows = d[3], restart = d[4] | d[5] << 8, packed = flags & 1;
+    if (kind === 0) return { jpeg: null, blocks: [] };
+    let at = 8;
+    if (d[6]) this.sets = [{}, {}];
+    const tables = this.sets[packed];
+    for (const [bit, name] of [[4, "dqt"], [8, "dht"]]) if (flags & bit) {
+      const size = 2 + (d[at + 2] << 8 | d[at + 3]);
+      tables[name] = d.slice(at, at + size);
+      at += size;
+    }
+    let blocks = null;
+    if (kind === 2) {
+      const n = this.blocks, mode = new Uint8Array(n);
+      if (flags & 16) for (let i = 0; i < n;) { const b = d[at++], run = (b & 63) + 1; mode.fill(b >> 6, i, i + run); i += run; }
+      else { for (let i = 0; i < n; i++) mode[i] = d[at + (i >> 2)] >> (i & 3) * 2 & 3; at += n + 3 >> 2; }
+      blocks = [];
+      let last = null;
+      for (let i = 0, k = 0; i < n; i++) {
+        if (mode[i] === 0) { last = null; continue; }
+        if (mode[i] !== 2 || flags & 64) throw new Error("JPEG+: unknown block");
+        const x = i % 15 * 16, y = (i / 15 | 0) * 16;
+        const fx = packed ? k % 15 * 16 : x, fy = packed ? (k / 15 | 0) * 16 : y - row * 16;
+        k++;
+        if (last && x && fx) last[2] += 16; // next to each other: one copy
+        else blocks.push(last = [x, y, 16, fx, fy]);
+      }
+    }
+    if (!(flags & 2)) return { jpeg: null, blocks };
+    if (!tables.dqt || !tables.dht) throw new Error("JPEG+: no tables");
+    const high = (kind === 1 ? this.height : rows * 16), sampling = packed ? 0x11 : 0x22;
+    const head = [0xFF, 0xC0, 0, 17, 8, high >> 8, high & 255, 0, 240, 3, 1, sampling, 0, 2, 0x11, 1, 3, 0x11, 1];
+    if (restart) head.push(0xFF, 0xDD, 0, 4, restart >> 8, restart & 255);
+    head.push(0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0);
+    const parts = [[0xFF, 0xD8], tables.dqt, tables.dht, head, d.subarray(at), [0xFF, 0xD9]];
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); // (Firefox does not recognize a Blob in parts)
+    parts.reduce((n, p) => { all.set(p, n); return n + p.length; }, 0);
+    return { jpeg: new Blob([all], { type: "image/jpeg" }), blocks };
+  }
+}
+
+// H.264, the part that module/codecs/h264.c uses (browsers only offer their own decoder without delay to https
+// pages): I and P slices, CAVLC, 16x16 prediction from the image before, 16x16 and 4x4 intra prediction, no
+// deblocking. The code tables are those of minih264 (CC0): code << 4 | length (- 1 for the numbers of coefficients;
+// the last table of those: codes of 6 bits).
+const H264_TABLES = (() => {
+  const bytes = hex => hex.match(/../g).map(x => parseInt(x, 16));
+  const lookup = (codes, bits, short, fixed) => { // the next `bits` bits -> index << 5 | length
+    const t = new Uint16Array(1 << bits);
+    codes.forEach((c, i) => {
+      const length = fixed || (c & 15) + short, code = fixed ? c : c >> 4;
+      if (!short || (i >> 2) + (i & 3) <= (codes.length > 17 ? 16 : 4)) t.fill(i << 5 | length, code << bits - length, code + 1 << bits - length);
+    });
+    return t;
+  };
+  const token = ["10111234554556357767574678685847796959487a6a5a49fcecdc4abcac9ccc8cedddcdfdad9d8dbdeedecefeae9e8ebe1edfcfffef9f8fbfaf5fff7f6fffff4f", "31213253b574954375a555647665568577665745476758467868da48faea9acabaaadb8afbeb9bcbbbabdccc8bec9c8cfcac6c1cbcbdad4d7c8d5dff9d6dffff7d", "f3e3d3c3f5f4e4b3b5c4b4a385a49493f684d583b6e595d496a5d6c586e6a6c6f7e7d7c7b7a79787f8e8d8c8b8a898a98878b969d9c97929998939ff5949ffff19", "0301060b00050a0f04090e13080d12170c11161b10151a1f14191e23181d22271c21262b20252a2f24292e33282d32372c31363b30353a3f34393e00383d00003c", "1110125575652606453627ff3537ffff25"].map((s, i) => lookup(bytes(s), 16, 1, i === 3 ? 6 : 0));
+  const zeros = "11332334243525362637273828392919 736353433354443424352536261606 5473635344344333243525161506 35735444635343343324251505 544434736353433324151405 1615736353433323141306 16155343333223141306 161415333222231306 1606143222131215 15051332221214 041413231133 0414121113 03131112 021211 0111".split(" ").map(s => lookup(bytes(s), 9, 0));
+  const zerosDc = "11121303 111202 1101".split(" ").map(s => lookup(bytes(s), 3, 0));
+  const run = "1101 111202 32221202 3222121303 322233231303 32031333235343 736353433323131415161718191a1b".split(" ").map(s => lookup(bytes(s), 11, 0));
+  const cbp = [[47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41], [0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41]];
+  return { token, zeros, zerosDc, run, cbp };
+})();
+
+class H264 {
+  constructor(width, height) {
+    Object.assign(this, { width, height, mbx: width / 16, mby: height / 16 });
+    const plane = (w, h, pad) => ({ w, h, pad, stride: w + 2 * pad, at: pad * (w + 2 * pad) + pad, data: new Uint8Array((w + 2 * pad) * (h + 2 * pad)) });
+    const picture = () => [plane(width, height, 32), plane(width / 2, height / 2, 16), plane(width / 2, height / 2, 16)];
+    this.cur = picture();
+    this.ref = picture();
+    const n = this.mbx * this.mby;
+    this.slice = new Int32Array(n).fill(-1);      // the slice a macroblock was decoded in
+    this.intra = new Uint8Array(n);
+    this.mvx = new Int16Array(n); this.mvy = new Int16Array(n);
+    this.nz = [new Uint8Array(n * 16), new Uint8Array(n * 4), new Uint8Array(n * 4)]; // coefficients per 4x4 block
+    this.mode4 = new Int8Array(n * 16);
+    this.coef = new Int32Array(384);
+    this.coded = new Uint8Array(24);              // blocks of `coef` that are not empty
+    this.level = new Int32Array(16);
+    this.mid = new Int32Array(21 * 16);
+    this.pa = new Uint8Array(256); this.pb = new Uint8Array(256);
+    this.edge = new Uint8Array(13);
+    this.sliceId = 0;
+    this.ready = false;                           // there was a key frame
+  }
+
+  // ---- Bits
+  load(d, from, to) { // without the escape bytes
+    if (!this.buf || this.buf.length < to - from + 8) this.buf = new Uint8Array((to - from) * 2 + 64);
+    const b = this.buf;
+    let n = 0, zeros = 0;
+    for (let i = from; i < to; i++) {
+      const v = d[i];
+      if (zeros === 2 && v === 3) { zeros = 0; continue; }
+      zeros = v === 0 ? zeros + 1 : 0;
+      if (zeros > 2) zeros = 2;
+      b[n++] = v;
+    }
+    b.fill(0, n, n + 8);
+    this.pos = 0;
+    this.end = n * 8;
+  }
+  peek(n) { // 1 to 24
+    const b = this.buf, p = this.pos >> 3;
+    return (b[p] << 24 | b[p + 1] << 16 | b[p + 2] << 8 | b[p + 3]) << (this.pos & 7) >>> 32 - n;
+  }
+  bits(n) { const v = this.peek(n); this.pos += n; return v; }
+  prefix() { // zeros up to the next 1, which is skipped, too
+    let n = 0;
+    for (;;) {
+      const v = this.peek(16);
+      if (v) { const z = Math.clz32(v) - 16; this.pos += z + 1; return n + z; }
+      n += 16;
+      this.pos += 16;
+      if (this.pos > this.end) throw new Error("H.264: damaged");
+    }
+  }
+  ue() { const n = this.prefix(); return n ? (1 << n) - 1 + this.bits(n) : 0; }
+  se() { const v = this.ue(); return v & 1 ? v + 1 >> 1 : -(v >> 1); }
+
+  // ---- Pictures
+  // Decodes a packet; returns the image (RGBA) or null
+  decode(d) {
+    let start = -1, slices = 0;
+    for (let i = 0; i + 3 <= d.length; i++) {
+      if (d[i] || d[i + 1] || d[i + 2] !== 1) continue;
+      if (start >= 0) slices += this.unit(d, start, i);
+      start = i + 3;
+      i += 2;
+    }
+    if (start >= 0) slices += this.unit(d, start, d.length);
+    if (!slices) return null;
+    for (const p of this.cur) this.extend(p);
+    [this.cur, this.ref] = [this.ref, this.cur];
+    return this.image(this.ref);
+  }
+
+  unit(d, from, to) {
+    const type = d[from] & 31;
+    if (type !== 1 && type !== 5) return 0; // (the headers are always the same)
+    if (type === 1 && !this.ready) throw new Error("H.264: no key frame yet");
+    while (to > from && d[to - 1] === 0) to--;
+    this.load(d, from + 1, to);
+    this.decodeSlice(type === 5);
+    if (type === 5) this.ready = true;
+    return 1;
+  }
+
+  extend({ w, h, pad, stride, at, data }) {
+    for (let y = 0, o = at; y < h; y++, o += stride) {
+      data.fill(data[o], o - pad, o);
+      data.fill(data[o + w - 1], o + w, o + w + pad);
+    }
+    for (let y = 1; y <= pad; y++) {
+      data.copyWithin(at - pad - y * stride, at - pad, at - pad + stride);
+      data.copyWithin(at - pad + (h - 1 + y) * stride, at - pad + (h - 1) * stride, at - pad + h * stride);
+    }
+  }
+
+  // Full range BT.601, as in JPEG, with smooth colors
+  image([Y, U, V]) {
+    const w = this.width, h = this.height, out = new ImageData(w, h), px = new Uint32Array(out.data.buffer), half = w / 2;
+    const u = this.rowU ||= new Int32Array(half + 2), v = this.rowV ||= new Int32Array(half + 2);
+    const clip = this.clip ||= Uint8ClampedArray.from({ length: 1024 }, (_, i) => i - 384);
+    let k = 0;
+    for (let y = 0; y < h; y++) {
+      const c = U.at + (y >> 1) * U.stride - 1, c2 = c + (y & 1 ? U.stride : -U.stride);
+      for (let x = 0; x < half + 2; x++) { u[x] = 3 * U.data[c + x] + U.data[c2 + x]; v[x] = 3 * V.data[c + x] + V.data[c2 + x]; }
+      for (let x = 0, o = Y.at + y * Y.stride; x < w; x++, o++) {
+        const i = (x >> 1) + 1, j = x & 1 ? i + 1 : i - 1;
+        const cb = 3 * u[i] + u[j] - 2048, cr = 3 * v[i] + v[j] - 2048, l = Y.data[o] + 384; // 16 * color
+        px[k++] = clip[l + (5743 * cr + 32768 >> 16)] | clip[l - (1410 * cb + 2925 * cr + 32768 >> 16)] << 8 | clip[l + (7258 * cb + 32768 >> 16)] << 16 | 0xFF000000;
+      }
+    }
+    return out;
+  }
+
+  // ---- Slices and macroblocks
+  decodeSlice(key) {
+    let mb = this.ue();
+    const type = this.ue() % 5;
+    this.ue();
+    this.bits(5);                                 // frame_num
+    if (key) { this.ue(); this.bits(2); }
+    else if (this.bits(3)) throw new Error("H.264: unsupported");
+    this.setQp(26 + this.se());
+    if (this.ue() !== 1 || (type !== 0 && type !== 2)) throw new Error("H.264: unsupported");
+    // The data ends before the last 1 bit
+    let stop = this.end - 1;
+    while (stop > 0 && !(this.buf[stop >> 3] >> 7 - (stop & 7) & 1)) stop--;
+    const id = ++this.sliceId, total = this.mbx * this.mby;
+    while (this.pos < stop) {
+      if (type === 0) {
+        for (let run = this.ue(); run > 0; run--) {
+          if (mb >= total) throw new Error("H.264: damaged");
+          this.skip(mb++, id);
+        }
+        if (this.pos >= stop) break;
+      }
+      if (mb >= total) throw new Error("H.264: damaged");
+      this.macroblock(mb++, id, type === 2);
+    }
+  }
+
+  setQp(qp) {
+    const chroma = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39];
+    const V = [[10, 13, 16], [11, 14, 18], [13, 16, 20], [14, 18, 23], [16, 20, 25], [18, 23, 29]];
+    this.qp = qp;
+    this.scale = [qp, qp < 30 ? qp : chroma[qp - 30]].map(q => // per position of a 4x4 block
+      Int32Array.from({ length: 16 }, (_, i) => V[q % 6][(i & 1) + (i >> 2 & 1)] << (q / 6 | 0)));
+  }
+
+  // Are the macroblocks around it in the same slice?
+  around(mb, id) {
+    const x = mb % this.mbx, w = this.mbx, s = this.slice;
+    this.hasL = x > 0 && s[mb - 1] === id;
+    this.hasT = mb >= w && s[mb - w] === id;
+    this.hasTR = mb >= w && x < w - 1 && s[mb - w + 1] === id;
+    this.hasTL = mb > w && x > 0 && s[mb - w - 1] === id;
+  }
+
+  predictMv(mb) {
+    const w = this.mbx, none = -1;
+    const a = this.hasL && !this.intra[mb - 1] ? mb - 1 : none, b = this.hasT && !this.intra[mb - w] ? mb - w : none;
+    const ci = this.hasTR ? mb - w + 1 : this.hasTL ? mb - w - 1 : none, c = ci >= 0 && !this.intra[ci] ? ci : none;
+    if ((a >= 0) + (b >= 0) + (c >= 0) === 1 || (a >= 0 && !this.hasT && ci < 0)) {
+      const i = a >= 0 ? a : b >= 0 ? b : c;
+      this.px = this.mvx[i]; this.py = this.mvy[i];
+      return;
+    }
+    const mid = m => {
+      const p = a < 0 ? 0 : m[a], q = b < 0 ? 0 : m[b], r = c < 0 ? 0 : m[c];
+      return Math.max(Math.min(p, q), Math.min(Math.max(p, q), r));
+    };
+    this.px = mid(this.mvx); this.py = mid(this.mvy);
+  }
+
+  clear(mb) {
+    this.nz[0].fill(0, mb * 16, mb * 16 + 16);
+    this.nz[1].fill(0, mb * 4, mb * 4 + 4);
+    this.nz[2].fill(0, mb * 4, mb * 4 + 4);
+    this.mode4.fill(2, mb * 16, mb * 16 + 16);
+  }
+
+  skip(mb, id) {
+    this.slice[mb] = id;
+    this.around(mb, id);
+    const w = this.mbx, still = i => !this.intra[i] && !this.mvx[i] && !this.mvy[i];
+    if (!this.hasL || !this.hasT || still(mb - 1) || still(mb - w)) this.px = this.py = 0;
+    else this.predictMv(mb);
+    this.intra[mb] = 0;
+    this.mvx[mb] = this.px; this.mvy[mb] = this.py;
+    this.clear(mb);
+    this.predictInter(mb, this.px, this.py);
+  }
+
+  macroblock(mb, id, key) {
+    let type = this.ue();
+    this.slice[mb] = id;
+    this.around(mb, id);
+    this.clear(mb);
+    this.coef.fill(0);
+    this.coded.fill(0);
+    let mode16 = -1, intra4 = false, cbp = 0, chromaMode = 0;
+    if (!key && type === 0) {
+      this.predictMv(mb);
+      const x = this.mvx[mb] = this.px + this.se(), y = this.mvy[mb] = this.py + this.se();
+      this.intra[mb] = 0;
+      this.predictInter(mb, x, y);
+    } else {
+      if (!key) type -= 5;
+      if (type < 0 || type > 24) throw new Error("H.264: unsupported");
+      this.intra[mb] = 1;
+      this.mvx[mb] = this.mvy[mb] = 0;
+      if (type === 0) { intra4 = true; this.modes4(mb); }
+      else { mode16 = type - 1 & 3; cbp = ((type - 1 >> 2) % 3) << 4 | (type > 12 ? 15 : 0); }
+      chromaMode = this.ue();
+    }
+    if (mode16 < 0) cbp = H264_TABLES.cbp[intra4 ? 0 : 1][this.ue()];
+    if (cbp || mode16 >= 0) { const delta = this.se(); if (delta) this.setQp(this.qp + delta); }
+
+    // Coefficients
+    if (mode16 >= 0) this.residual(0, this.context(mb, 0, 0), 16, 0, null);
+    if (mode16 >= 0) this.lumaDc();
+    if (cbp & 15) for (let i = 0; i < 16; i++) {
+      const b = (i & 1) + (i >> 2 & 1) * 2 + ((i >> 1 & 1) + (i >> 3 & 1) * 2) * 4; // raster order
+      if (!(cbp >> (i >> 2) & 1)) continue;
+      const n = this.residual(b * 16, this.context(mb, 0, b), mode16 >= 0 ? 15 : 16, mode16 >= 0 ? 1 : 0, this.scale[0]);
+      this.nz[0][mb * 16 + b] = n;
+      if (n) this.coded[b] = 1;
+    }
+    if (cbp >> 4) for (let p = 0; p < 2; p++) {
+      this.residual(256 + p * 64, -1, 4, 0, null);
+      this.chromaDc(256 + p * 64, 16 + p * 4);
+    }
+    if (cbp >> 4 === 2) for (let p = 0; p < 2; p++) for (let b = 0; b < 4; b++) {
+      const n = this.residual(256 + p * 64 + b * 16, this.context(mb, p + 1, b), 15, 1, this.scale[1]);
+      this.nz[p + 1][mb * 4 + b] = n;
+      if (n) this.coded[16 + p * 4 + b] = 1;
+    }
+
+    // Pixels
+    const x = mb % this.mbx, y = mb / this.mbx | 0, [Y, U, V] = this.cur, o = Y.at + (y * Y.stride + x) * 16, oc = U.at + (y * U.stride + x) * 8;
+    if (mode16 >= 0) this.predictBlock(Y.data, o, Y.stride, 16, mode16);
+    for (let b = 0; b < 16; b++) {
+      const i = intra4 ? (b & 1) + (b >> 2 & 1) * 2 + ((b >> 1 & 1) + (b >> 3 & 1) * 2) * 4 : b, at = o + (i >> 2) * 4 * Y.stride + (i & 3) * 4;
+      if (intra4) this.predict4(Y.data, at, Y.stride, i, this.mode4[mb * 16 + i]);
+      if (this.coded[i]) this.add(Y.data, at, Y.stride, i * 16);
+    }
+    for (let p = 0; p < 2; p++) {
+      const { data, stride } = p ? V : U;
+      if (this.intra[mb]) this.predictChroma(data, oc, stride, chromaMode);
+      for (let b = 0; b < 4; b++) if (this.coded[16 + p * 4 + b]) this.add(data, oc + (b >> 1) * 4 * stride + (b & 1) * 4, stride, 256 + (p * 4 + b) * 16);
+    }
+  }
+
+  modes4(mb) {
+    const m = this.mode4, w = this.mbx;
+    for (let i = 0; i < 16; i++) {
+      const bx = (i & 1) + (i >> 2 & 1) * 2, by = (i >> 1 & 1) + (i >> 3 & 1) * 2, at = mb * 16 + by * 4 + bx;
+      const a = bx ? m[at - 1] : this.hasL ? m[at - 16 + 3] : -1, b = by ? m[at - 4] : this.hasT ? m[at - w * 16 + 12] : -1;
+      const expected = a < 0 || b < 0 ? 2 : Math.min(a, b);
+      if (this.bits(1)) m[at] = expected;
+      else { const r = this.bits(3); m[at] = r < expected ? r : r + 1; }
+    }
+  }
+
+  // Number of coefficients that the blocks around have: selects the code table
+  context(mb, plane, b) {
+    const nz = this.nz[plane], n = plane ? 2 : 4, size = n * n, at = mb * size + b, bx = b % n, by = b / n | 0;
+    const a = bx ? nz[at - 1] : this.hasL ? nz[at - size + n - 1] : -1, t = by ? nz[at - n] : this.hasT ? nz[at - this.mbx * size + size - n] : -1;
+    return a < 0 ? Math.max(t, 0) : t < 0 ? a : a + t + 1 >> 1;
+  }
+
+  // Coefficients of a block to `coef`, multiplied with scale; returns their number. context -1: color DC
+  residual(out, context, max, first, scale) {
+    const T = H264_TABLES, level = this.level;
+    const token = T.token[context < 0 ? 4 : context < 2 ? 0 : context < 4 ? 1 : context < 8 ? 2 : 3][this.peek(16)];
+    if (!token) throw new Error("H.264: damaged");
+    this.pos += token & 31;
+    const ones = token >> 5 & 3, total = (token >> 7) + ones;
+    if (!total) return 0;
+    if (total > max) throw new Error("H.264: damaged");
+    for (let i = 0; i < ones; i++) level[i] = this.bits(1) ? -1 : 1;
+    for (let i = ones, length = total > 10 && ones < 3 ? 1 : 0; i < total; i++) {
+      const prefix = this.prefix();
+      let code = Math.min(prefix, 15) << length;
+      const size = prefix === 14 && !length ? 4 : prefix >= 15 ? prefix - 3 : length;
+      if (size) code += this.bits(size);
+      if (prefix >= 15 && !length) code += 15;
+      if (prefix >= 16) code += (1 << prefix - 3) - 4096;
+      if (i === ones && ones < 3) code += 2;
+      const v = level[i] = code & 1 ? -(code + 1 >> 1) : (code >> 1) + 1;
+      if (!length) length = 1;
+      if (Math.abs(v) > 3 << length - 1 && length < 6) length++;
+    }
+    let zeros = 0;
+    if (total < max) {
+      const z = max === 4 ? T.zerosDc[total - 1][this.peek(3)] : T.zeros[total - 1][this.peek(9)];
+      this.pos += z & 31;
+      zeros = z >> 5;
+    }
+    const coef = this.coef, zigzag = H264.ZIGZAG;
+    let at = first + total - 1 + zeros;
+    if (at >= 16) throw new Error("H.264: damaged");
+    for (let i = 0; i < total; i++) {
+      const p = max === 4 ? at : zigzag[at];
+      coef[out + p] = scale ? level[i] * scale[p] : level[i];
+      at--;
+      if (zeros && i < total - 1) {
+        const r = T.run[Math.min(zeros, 7) - 1][this.peek(11)];
+        this.pos += r & 31;
+        zeros -= r >> 5;
+        at -= r >> 5;
+      }
+    }
+    return total;
+  }
+
+  lumaDc() { // the first 16 of coef are the DC coefficients of the 16 blocks
+    const c = this.coef, t = this.level, s = this.scale[0][0];
+    for (let i = 0; i < 4; i++) {
+      const a = c[i * 4] + c[i * 4 + 1], b = c[i * 4] - c[i * 4 + 1], d = c[i * 4 + 2] - c[i * 4 + 3], e = c[i * 4 + 2] + c[i * 4 + 3];
+      t[i * 4] = a + e; t[i * 4 + 1] = a - e; t[i * 4 + 2] = b - d; t[i * 4 + 3] = b + d;
+    }
+    c.fill(0, 0, 16);
+    for (let i = 0; i < 4; i++) {
+      const a = t[i] + t[i + 4], b = t[i] - t[i + 4], d = t[i + 8] - t[i + 12], e = t[i + 8] + t[i + 12];
+      [a + e, a - e, b - d, b + d].forEach((v, k) => {
+        v = v * s + 2 >> 2;
+        c[(k * 4 + i) * 16] = v;
+        if (v) this.coded[k * 4 + i] = 1;
+      });
+    }
+  }
+
+  chromaDc(at, block) {
+    const c = this.coef, s = this.scale[1][0], [a, b, d, e] = [c[at], c[at + 1], c[at + 2], c[at + 3]];
+    c.fill(0, at, at + 4);
+    [a + b + d + e, a - b + d - e, a + b - d - e, a - b - d + e].forEach((v, k) => {
+      v = v * s >> 1;
+      c[at + k * 16] = v;
+      if (v) this.coded[block + k] = 1;
+    });
+  }
+
+  // Inverse transform of coef[i...] onto the prediction
+  add(d, at, stride, i) {
+    const c = this.coef, clip = v => v < 0 ? 0 : v > 255 ? 255 : v;
+    for (let k = i; k < i + 16; k += 4) {
+      const a = c[k] + c[k + 2], b = c[k] - c[k + 2], e = (c[k + 1] >> 1) - c[k + 3], f = c[k + 1] + (c[k + 3] >> 1);
+      c[k] = a + f; c[k + 1] = b + e; c[k + 2] = b - e; c[k + 3] = a - f;
+    }
+    for (let k = i; k < i + 4; k++, at++) {
+      const a = c[k] + c[k + 8] + 32, b = c[k] - c[k + 8] + 32, e = (c[k + 4] >> 1) - c[k + 12], f = c[k + 4] + (c[k + 12] >> 1);
+      d[at] = clip(d[at] + (a + f >> 6));
+      d[at + stride] = clip(d[at + stride] + (b + e >> 6));
+      d[at + 2 * stride] = clip(d[at + 2 * stride] + (b - e >> 6));
+      d[at + 3 * stride] = clip(d[at + 3 * stride] + (a - f >> 6));
+    }
+  }
+
+  // ---- Prediction from the pixels around
+  predictBlock(d, o, stride, n, mode) { // 16x16: 0 from above, 1 from the left, 2 average
+    if (mode === 0) { for (let y = 0; y < n; y++) d.copyWithin(o + y * stride, o - stride, o - stride + n); return; }
+    if (mode === 1) { for (let y = 0; y < n; y++) d.fill(d[o + y * stride - 1], o + y * stride, o + y * stride + n); return; }
+    if (mode !== 2) throw new Error("H.264: unsupported");
+    let sum = 0, have = 0;
+    if (this.hasT) { for (let i = 0; i < n; i++) sum += d[o - stride + i]; have++; }
+    if (this.hasL) { for (let i = 0; i < n; i++) sum += d[o + i * stride - 1]; have++; }
+    const v = have ? (sum + n * have / 2) / (n * have) | 0 : 128;
+    for (let y = 0; y < n; y++) d.fill(v, o + y * stride, o + y * stride + n);
+  }
+
+  predictChroma(d, o, stride, mode) { // 0 average, 1 from the left, 2 from above
+    if (mode) { this.predictBlock(d, o, stride, 8, mode === 1 ? 1 : mode === 2 ? 0 : 3); return; }
+    const top = x => this.hasT ? d[o - stride + x] + d[o - stride + x + 1] + d[o - stride + x + 2] + d[o - stride + x + 3] : -1;
+    const left = y => this.hasL ? d[o + y * stride - 1] + d[o + (y + 1) * stride - 1] + d[o + (y + 2) * stride - 1] + d[o + (y + 3) * stride - 1] : -1;
+    const t0 = top(0), t1 = top(4), l0 = left(0), l1 = left(4);
+    const both = (t, l) => t >= 0 && l >= 0 ? t + l + 4 >> 3 : one(t, l), one = (a, b) => a >= 0 ? a + 2 >> 2 : b >= 0 ? b + 2 >> 2 : 128;
+    const v = [both(t0, l0), one(t1, l0), one(l1, t0), both(t1, l1)];
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 2; x++) d.fill(v[(y >> 2) * 2 + x], o + y * stride + x * 4, o + y * stride + x * 4 + 4);
+  }
+
+  predict4(d, o, stride, b, mode) {
+    const bx = b & 3, by = b >> 2, e = this.edge; // e: the left pixels from below, the corner (4), 8 above
+    const L = bx || this.hasL, T = by || this.hasT;
+    if (mode === 2) {
+      let sum = 0;
+      if (T) sum += d[o - stride] + d[o - stride + 1] + d[o - stride + 2] + d[o - stride + 3];
+      if (L) sum += d[o - 1] + d[o + stride - 1] + d[o + 2 * stride - 1] + d[o + 3 * stride - 1];
+      const v = L && T ? sum + 4 >> 3 : L || T ? sum + 2 >> 2 : 128;
+      for (let y = 0; y < 4; y++) d.fill(v, o + y * stride, o + y * stride + 4);
+      return;
+    }
+    for (let i = 0; i < 4; i++) { e[3 - i] = d[o + i * stride - 1]; e[5 + i] = d[o - stride + i]; }
+    e[4] = d[o - stride - 1];
+    const TR = by === 0 ? (bx < 3 ? this.hasT : this.hasTR) : bx !== 3 && !(bx === 1 && by !== 2);
+    for (let i = 4; i < 8; i++) e[5 + i] = TR ? d[o - stride + i] : e[8];
+    const two = i => e[i] + e[i + 1] + 1 >> 1, three = i => e[i - 1] + 2 * e[i] + e[i + 1] + 2 >> 2; // i: the middle
+    for (let y = 0; y < 4; y++, o += stride) for (let x = 0; x < 4; x++) {
+      let v, z;
+      switch (mode) {
+        case 0: v = e[5 + x]; break;
+        case 1: v = e[3 - y]; break;
+        case 3: v = x + y === 6 ? e[11] + 3 * e[12] + 2 >> 2 : three(6 + x + y); break;
+        case 4: v = three(4 + x - y); break;
+        case 5: z = 2 * x - y; v = z >= 0 ? (z & 1 ? three(4 + x - (y >> 1)) : two(4 + x - (y >> 1))) : z === -1 ? three(4) : three(5 - y); break;
+        case 6: z = 2 * y - x; v = z >= 0 ? (z & 1 ? three(4 - y + (x >> 1)) : two(3 - y + (x >> 1))) : z === -1 ? three(4) : three(3 + x); break;
+        case 7: v = y & 1 ? three(6 + x + (y >> 1)) : two(5 + x + (y >> 1)); break;
+        case 8: z = x + 2 * y; v = z > 5 ? e[0] : z === 5 ? e[1] + 3 * e[0] + 2 >> 2 : z & 1 ? three(2 - y - (x >> 1)) : two(2 - y - (x >> 1)); break;
+        default: throw new Error("H.264: damaged");
+      }
+      d[o + x] = v;
+    }
+  }
+
+  // ---- Prediction from the image before
+  predictInter(mb, mvx, mvy) {
+    const x = mb % this.mbx, y = mb / this.mbx | 0, cap = (v, a, b) => v < a ? a : v > b ? b : v;
+    const [Y] = this.ref, s = Y.stride, D = this.cur[0].data, R = Y.data;
+    const px = cap(x * 16 + (mvx >> 2), -24, this.width + 8), py = cap(y * 16 + (mvy >> 2), -24, this.height + 8);
+    const from = Y.at + py * s + px, to = Y.at + (y * s + x) * 16, fx = mvx & 3, fy = mvy & 3;
+    if (!fx && !fy) for (let i = 0; i < 16; i++) copyRow(D, to + i * s, R, from + i * s, 16);
+    else {
+      const a = this.pa, b = this.pb;
+      let two = true;
+      if (fx && fy && (fx === 2 || fy === 2)) { // the center, or between it and the half position next to it
+        this.center(R, from, s, a);
+        if (fx === 2 && fy === 2) two = false;
+        else if (fx === 2) this.across(R, from + (fy === 3 ? s : 0), s, b);
+        else this.down(R, from + (fx === 3 ? 1 : 0), s, b);
+      } else if (fx && fy) {
+        this.across(R, from + (fy === 3 ? s : 0), s, a);
+        this.down(R, from + (fx === 3 ? 1 : 0), s, b);
+      } else {
+        if (fx) this.across(R, from, s, a); else this.down(R, from, s, a);
+        if (fx === 2 || fy === 2) two = false;
+        else { const f = from + (fx === 3 ? 1 : fy === 3 ? s : 0); for (let i = 0; i < 16; i++) copyRow(b, i * 16, R, f + i * s, 16); }
+      }
+      for (let i = 0, k = 0; i < 16; i++) for (let j = 0, o = to + i * s; j < 16; j++, k++, o++) D[o] = two ? a[k] + b[k] + 1 >> 1 : a[k];
+    }
+    for (let p = 1; p < 3; p++) {
+      const C = this.ref[p], sc = C.stride, r = C.data, d = this.cur[p].data, cx = mvx & 7, cy = mvy & 7;
+      const f = C.at + cap(y * 8 + (mvy >> 3), -12, this.height / 2 + 4) * sc + cap(x * 8 + (mvx >> 3), -12, this.width / 2 + 4), t = C.at + (y * sc + x) * 8;
+      if (!cx && !cy) { for (let i = 0; i < 8; i++) copyRow(d, t + i * sc, r, f + i * sc, 8); continue; }
+      const w0 = (8 - cx) * (8 - cy), w1 = cx * (8 - cy), w2 = (8 - cx) * cy, w3 = cx * cy;
+      for (let i = 0; i < 8; i++) for (let j = 0, q = f + i * sc, o = t + i * sc; j < 8; j++, q++, o++)
+        d[o] = w0 * r[q] + w1 * r[q + 1] + w2 * r[q + sc] + w3 * r[q + sc + 1] + 32 >> 6;
+    }
+  }
+  across(r, f, s, out) {
+    for (let i = 0, k = 0; i < 16; i++) for (let j = 0, q = f + i * s; j < 16; j++, q++, k++) {
+      const v = r[q - 2] + r[q + 3] - 5 * (r[q - 1] + r[q + 2]) + 20 * (r[q] + r[q + 1]) + 16 >> 5;
+      out[k] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  down(r, f, s, out) {
+    for (let i = 0, k = 0; i < 16; i++) for (let j = 0, q = f + i * s; j < 16; j++, q++, k++) {
+      const v = r[q - 2 * s] + r[q + 3 * s] - 5 * (r[q - s] + r[q + 2 * s]) + 20 * (r[q] + r[q + s]) + 16 >> 5;
+      out[k] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  center(r, f, s, out) {
+    const m = this.mid;
+    for (let i = 0, k = 0; i < 21; i++) for (let j = 0, q = f + (i - 2) * s; j < 16; j++, q++, k++)
+      m[k] = r[q - 2] + r[q + 3] - 5 * (r[q - 1] + r[q + 2]) + 20 * (r[q] + r[q + 1]);
+    for (let k = 0; k < 256; k++) {
+      const v = m[k] + m[k + 80] - 5 * (m[k + 16] + m[k + 64]) + 20 * (m[k + 32] + m[k + 48]) + 512 >> 10;
+      out[k] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+}
+H264.ZIGZAG = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+function copyRow(d, o, s, f, n) { for (let i = 0; i < n; i++) d[o + i] = s[f + i]; }
+
 // The images arrive rotated: 240 pixels wide, each row is a column of the screen
 class Screen {
   constructor(canvas, width) {
@@ -395,15 +944,34 @@ class Screen {
   }
   reset() {
     this.valid = false; this.pending = null;
+    this.plus = this.h264 = null; // decoders, made when they are needed
+    this.skipping = false;
     for (const w of this.waiting || []) w.image.close?.();
     this.waiting = []; this.spare = [];
+  }
+
+  // A frame of another codec (0x44): in order, at once. Returns what paste needs: a promise of the image
+  decode(codec, data, f) {
+    if (codec === 2) {
+      const image = (this.h264 ||= new H264(240, this.width)).decode(data);
+      return Promise.resolve(image);
+    }
+    if (codec !== 1) throw new Error("unknown codec");
+    const { jpeg, blocks } = (this.plus ||= new JpegPlus(this.width)).decode(data);
+    f.blocks = blocks;
+    return jpeg ? createImageBitmap(jpeg) : Promise.resolve(null);
   }
 
   // Pastes a frame onto the image. Split mode: an image is complete when both of its parts are here
   paste(f, image) {
     if (this.pending && (!f.part || this.pending.seq !== f.seq || this.pending.halves.has(f.first))) { this.pending = null; this.show(0); }
     const full = this.width / 16;
-    if (f.delta) {
+    if (f.codec) {
+      if (image instanceof ImageData) this.draw.putImageData(image, 0, 0);
+      else if (image && !f.blocks) this.draw.drawImage(image, 0, 0);
+      else if (image) for (const [x, y, w, fx, fy] of f.blocks) this.draw.drawImage(image, fx, fy, w, 16, x, y, w, 16);
+      this.valid = true;
+    } else if (f.delta) {
       if (!this.valid) { send(0x2A); return; }
       if (image) for (let b = 0, i = 0; b < 15 * f.rows; b++) if (f.bitmap[b >> 3] >> (b & 7) & 1) {
         this.draw.drawImage(image, i % 15 * 16, (i / 15 | 0) * 16, 16, 16, b % 15 * 16, (f.first + (b / 15 | 0)) * 16, 16, 16);
@@ -449,18 +1017,19 @@ class Screen {
 const screens = [new Screen(view.bottom, 320), new Screen(view.top, 400)]; // as in the protocol: 0 bottom, 1 top
 
 const stats = { frames: [0, 0], bytes: 0, quality: [0, 0], since: performance.now() };
-let queue = Promise.resolve(), queued = 0, skipping = false;
+let queue = Promise.resolve(), queued = 0;
 
 function frame(type, d) { // d: the whole message
   const v = new DataView(d.buffer, d.byteOffset, d.length), flags = d[2], s = flags & 1, screen = screens[s];
   const f = { delta: type === 0x40, part: !!(flags & 2), complete: !!(flags & 4), first: 0, rows: screen.width / 16, seq: v.getUint16(10, true), due: 0 };
+  if (type === 0x44) { f.codec = d[8]; f.key = !!(d[10] & 1); }
   if (f.part) { f.first = d[8]; f.rows = d[9]; }
   stats.frames[s] += f.rows * 16 / screen.width;
   stats.bytes += d.length;
   stats.quality[s] = d[3];
   // Too slow to decode all: drop what waits, and go on with whole images
-  if (queued > 24) { if (!skipping) send(0x2A); skipping = true; }
-  if (skipping) { if (f.delta || f.part && f.first || queued > 4) return; skipping = false; }
+  if (queued > 24) { if (!screens[0].skipping && !screens[1].skipping) send(0x2A); screens[0].skipping = screens[1].skipping = true; }
+  if (screen.skipping) { if (f.codec ? !f.key : f.delta || f.part && f.first || queued > 4) return; screen.skipping = false; }
   let data = d.subarray(24);
   if (f.delta) {
     const n = 15 * f.rows + 7 >> 3;
@@ -469,11 +1038,14 @@ function frame(type, d) { // d: the whole message
   }
   if (set.smooth && !document.hidden) f.due = playout.due(v.getUint16(18, true), performance.now());
   // Decoded at the same time, pasted in order
-  const image = data.length ? createImageBitmap(new Blob([data], { type: "image/jpeg" })) : Promise.resolve(null);
+  let image;
+  if (f.codec) {
+    try { image = screen.decode(f.codec, data, f); } catch (error) { console.error(error); screen.skipping = true; send(0x2A); return; }
+  } else image = data.length ? createImageBitmap(new Blob([data], { type: "image/jpeg" })) : Promise.resolve(null);
   image.catch(() => {});
   queued++;
   const link = socket;
-  queue = queue.then(() => image).then(i => { if (link === socket) screen.paste(f, i); i?.close(); }, () => send(0x2A)).then(() => { queued--; });
+  queue = queue.then(() => image).then(i => { if (link === socket) screen.paste(f, i); i?.close?.(); }, () => send(0x2A)).then(() => { queued--; });
 }
 
 function tick(now) {
@@ -533,6 +1105,7 @@ function started() {
   for (const s of screens) s.reset();
   playout = new Playout();
   player.reset();
+  send(0x38, set.topCodec, set.bottomCodec, 1); // (older versions of the module ignore it, and send JPEG)
   send(0x26); // before the start: the streamer switches surround sound to stereo
   const flags = 1 | 8 | 16 | 32 | 128; // 804 MHz, complete images and times, changed blocks, keep-alive, split mode
   send(0x20, set.screens, set.topQuality, 0, 0, 0, flags);
@@ -569,7 +1142,7 @@ function receive(data) {
     const type = d[at + 1], left = d.length - at;
     let size;
     switch (type) {
-      case 0x38: case 0x40: size = left < 24 ? Infinity : 24 + v.getUint32(at + 12, true); break;
+      case 0x38: case 0x40: case 0x44: size = left < 24 ? Infinity : 24 + v.getUint32(at + 12, true); break;
       case 0x3A: size = left < 4 ? Infinity : 4 + v.getUint16(at + 2, true); break;
       case 0x41: case 0x3E: size = 2; break;
       case 0x42: size = left < 10 ? Infinity : 10 + (d[at + 2] === 2 ? 4 * v.getUint16(at + 4, true) : 8 + v.getUint16(at + 4, true)); break;
@@ -577,7 +1150,7 @@ function receive(data) {
       default: throw new Error("unknown message " + type);
     }
     if (left < size) break;
-    if (type === 0x38 || type === 0x40) frame(type, d.subarray(at, at + size));
+    if (type === 0x38 || type === 0x40 || type === 0x44) frame(type, d.subarray(at, at + size));
     else if (type === 0x42 && set.sound) player.feed(d[at + 2], v.getUint16(at + 4, true), v.getUint16(at + 6, true), v, at + 10);
     else if (type === 0x3A) {
       const sound = / dspOutput=(\w+),(\w+)/.exec(new TextDecoder().decode(d.subarray(at + 4, at + size)));
@@ -729,8 +1302,8 @@ const next = (list, value, step) => list[(list.indexOf(value) + step + list.leng
 const HOTKEYS = {
   tab: () => change("control", !set.control), f3: () => change("swap", !set.swap), m: () => change("sound", !set.sound),
   v: d => change("volume", Math.max(0, Math.min(100, set.volume + 10 * d))),
-  r: d => change("topFps", FPS[Math.max(0, Math.min(6, FPS.indexOf(set.topFps) + d))]),
-  f: d => change("bottomFps", FPS[Math.max(0, Math.min(6, FPS.indexOf(set.bottomFps) + d))]),
+  r: d => change("topFps", FPS[Math.max(0, Math.min(FPS.length - 1, FPS.indexOf(set.topFps) + d))]),
+  f: d => change("bottomFps", FPS[Math.max(0, Math.min(FPS.length - 1, FPS.indexOf(set.bottomFps) + d))]),
   t: d => change("topQuality", Math.max(5, Math.min(100, set.topQuality + 5 * d))),
   g: d => change("bottomQuality", Math.max(5, Math.min(100, set.bottomQuality + 5 * d))),
   x: d => change("screens", next([3, 1, 2], set.screens, d)), n: d => change("layout", next(["auto", "side", "stacked"], set.layout, d)),

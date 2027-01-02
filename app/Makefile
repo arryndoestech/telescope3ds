@@ -39,11 +39,13 @@ INCLUDES	:=	include
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
 ROMFS		:=	romfs
-APP_TITLE	:=	Telescope3DS
+APP_TITLE	:=	$(if $(filter 1,$(CODEC_BENCH)),Telescope3DS Bench,Telescope3DS)
 APP_DESCRIPTION	:=	Play 3DS games from the comfort of your PC
 APP_AUTHOR	:=	Telescope3DS
 ICON		:=	icon.png
 MODULE	:=	../module
+# make CODEC_BENCH=1: with the module that compares codecs (module/bench)
+MODULE_CXI	:=	$(if $(filter 1,$(CODEC_BENCH)),telescope3ds-bench.cxi,telescope3ds.cxi)
 #GFXBUILD	:=	$(ROMFS)/gfx
 
 #---------------------------------------------------------------------------------
@@ -172,7 +174,7 @@ endif
 module:
 	@$(MAKE) --no-print-directory -C $(MODULE)
 	@mkdir -p $(ROMFS)
-	@cmp -s $(MODULE)/telescope3ds.cxi $(ROMFS)/telescope3ds.cxi || cp $(MODULE)/telescope3ds.cxi $(ROMFS)/telescope3ds.cxi
+	@cmp -s $(MODULE)/$(MODULE_CXI) $(ROMFS)/telescope3ds.cxi || cp $(MODULE)/$(MODULE_CXI) $(ROMFS)/telescope3ds.cxi
 
 all: module $(BUILD) $(GFXBUILD) $(DEPSDIR) $(ROMFS_T3XFILES) $(T3XHFILES)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile

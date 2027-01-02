@@ -18,9 +18,16 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	telescope3ds
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source codecs
 DATA		:=	data
-INCLUDES	:=	include
+INCLUDES	:=	include codecs
+
+# make CODEC_BENCH=1: telescope3ds-bench.cxi, with the codecs of bench/ to compare them on the console
+ifeq ($(CODEC_BENCH),1)
+TARGET		:=	telescope3ds-bench
+BUILD		:=	build_bench
+SOURCES		+=	bench
+endif
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -28,6 +35,9 @@ INCLUDES	:=	include
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 DEFINES	:=	-D__3DS__
+ifeq ($(CODEC_BENCH),1)
+DEFINES	+=	-DCODEC_BENCH
+endif
 
 ifeq ($(BUILD_FOR_GDB),1)
 	OPTFLAGS := -O0
@@ -137,7 +147,7 @@ DEPENDS	:=	$(OFILES:.o=.d)
 #---------------------------------------------------------------------------------
 all	:	$(OUTPUT).cxi
 
-$(OUTPUT).cxi	:	$(OUTPUT).elf $(OUTPUT).rsf
+$(OUTPUT).cxi	:	$(OUTPUT).elf $(TOPDIR)/telescope3ds.rsf
 	@# Sections padded to pages (no -nocodepadding, this is not a KIP): stock Luma loads the file as
 	@# /luma/sysmodules/0004013000006A02.cxi and copies the code as it is
 	@makerom -f ncch -rsf $(word 2,$^) -o $@ -elf $<

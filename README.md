@@ -38,17 +38,29 @@ On touch screens there are on-screen buttons
 
 If remote control is not available, turn off InputRedirection in Luma's Rosalina menu.
 
+## Image format
+
+The settings have a format for each screen:
+
+| Format | |
+|---|---|
+| JPEG | the oldest format, works everywhere |
+| JPEG+ | smaller images and less work for the console; the default for the top screen |
+| H.264 | by far the smallest for 3D games and moving maps, but the most work for the console; the default for the bottom screen |
+
+If your Wi-Fi is slow, try H.264 for the top screen, too.
+
 ## Desktop viewer
 
 `streaming.py` does the same as the web page in a window of its own. It needs Python:
 
 ```
 python3 -m venv venv
-./venv/bin/pip install pygame-ce
+./venv/bin/pip install pygame-ce av
 ./venv/bin/python streaming.py
 ```
 
-The next time, only the last line is needed.
+The next time, only the last line is needed. (`av` is for the format H.264 and can be left out.)
 On Windows, use `python` instead of `python3` and `venv\Scripts\` instead of `./venv/bin/`.
 
 If the console is not found, add `--ip` and the address that the app shows, without `http://`.
@@ -62,7 +74,9 @@ Run `make`. You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) (de
 ## Credits and license
 
 [GPL version 3](LICENSE) or later. Contains changed code from [Luma3DS](https://github.com/LumaTeam/Luma3DS) (Aurora
-Wright, TuxSH and contributors; input hooks mainly by Stary). The app follows
+Wright, TuxSH and contributors; input hooks mainly by Stary). The H.264 encoder uses parts of
+[minih264](https://github.com/lieff/minih264) ([CC0](module/codecs/third_party/minih264/LICENSE)). The codecs that are only
+for comparison (`module/bench`) contain code from libwebp and the WebM Project, and tables from FFmpeg. The app follows
 [3ds-recorder](https://github.com/BolgarMaxym97/3ds-recorder) by BolgarMaxym97
 ([MIT](docs/LICENSE-3ds-recorder.txt)). Inspired by
 [Byebyesky's streaming fork](https://github.com/Byebyesky/Luma3DS-Streaming-Fork).
